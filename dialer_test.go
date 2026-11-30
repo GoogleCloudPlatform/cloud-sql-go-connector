@@ -26,6 +26,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2994,5 +2996,584 @@ func TestDialer_IAMProbePreservesPerDialIPType(t *testing.T) {
 	mu.Unlock()
 	if len(dials) != 1 || dials[0] != net.JoinHostPort(privateIP, serverProxyPort) {
 		t.Fatalf("probe dialed %v, want [%s]", dials, net.JoinHostPort(privateIP, serverProxyPort))
+	}
+}
+
+var (
+	testTokenRSAKeyOnce sync.Once
+	testTokenRSAKey     *rsa.PrivateKey
+	testTokenRSAKeyErr  error
+)
+
+func getTestTokenRSAKey(t *testing.T) *rsa.PrivateKey {
+	t.Helper()
+	testTokenRSAKeyOnce.Do(func() {
+		testTokenRSAKey, testTokenRSAKeyErr = rsa.GenerateKey(rand.Reader, 2048)
+	})
+	if testTokenRSAKeyErr != nil {
+		t.Fatalf("failed to generate RSA key: %v", testTokenRSAKeyErr)
+	}
+	return testTokenRSAKey
+}
+
+type fakeOAuthResponse struct {
+	accessToken string
+	expiresIn   int64
+}
+
+type fakeOAuthServer struct {
+	server *httptest.Server
+	saJSON []byte
+
+	mu        sync.Mutex
+	calls     int
+	responses []fakeOAuthResponse
+	onRequest func(call int)
+}
+
+func newFakeOAuthServer(t *testing.T, responses []fakeOAuthResponse, onRequest func(call int)) *fakeOAuthServer {
+	t.Helper()
+	f := &fakeOAuthServer{
+		responses: responses,
+		onRequest: onRequest,
+	}
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		f.calls++
+		call := f.calls
+		idx := call - 1
+		if idx >= len(f.responses) {
+			idx = len(f.responses) - 1
+		}
+		resp := f.responses[idx]
+		hook := f.onRequest
+		f.mu.Unlock()
+
+		if hook != nil {
+			hook(call)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": resp.accessToken,
+			"token_type":   "Bearer",
+			"expires_in":   resp.expiresIn,
+		})
+	}))
+	t.Cleanup(f.server.Close)
+
+	key := getTestTokenRSAKey(t)
+	pemKey := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	sa := map[string]string{
+		"type":           "service_account",
+		"project_id":     "a-project-id",
+		"private_key_id": "a-private-key-id",
+		"private_key":    string(pemKey),
+		"client_email":   "email@example.com",
+		"client_id":      "12345",
+		"token_uri":      f.server.URL,
+	}
+	b, err := json.Marshal(sa)
+	if err != nil {
+		t.Fatalf("failed to marshal service account JSON: %v", err)
+	}
+	f.saJSON = b
+	return f
+}
+
+func (f *fakeOAuthServer) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestIAMTokenProviderSyncRefresh(t *testing.T) {
+	ctx := context.Background()
+	key := getTestTokenRSAKey(t)
+
+	type credMode struct {
+		name string
+		opts func(t *testing.T, saJSON []byte) []Option
+	}
+	credModes := []credMode{
+		{
+			name: "WithCredentialsJSON eager",
+			opts: func(_ *testing.T, saJSON []byte) []Option {
+				return []Option{WithRSAKey(key), WithCredentialsJSON(saJSON)}
+			},
+		},
+		{
+			name: "WithCredentialsJSON then WithLazyRefresh",
+			opts: func(_ *testing.T, saJSON []byte) []Option {
+				return []Option{WithRSAKey(key), WithCredentialsJSON(saJSON), WithLazyRefresh()}
+			},
+		},
+		{
+			name: "WithLazyRefresh then WithCredentialsJSON",
+			opts: func(_ *testing.T, saJSON []byte) []Option {
+				return []Option{WithRSAKey(key), WithLazyRefresh(), WithCredentialsJSON(saJSON)}
+			},
+		},
+		{
+			name: "WithCredentialsFile then WithLazyRefresh",
+			opts: func(t *testing.T, saJSON []byte) []Option {
+				p := filepath.Join(t.TempDir(), "sa.json")
+				if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return []Option{WithRSAKey(key), WithCredentialsFile(p), WithLazyRefresh()}
+			},
+		},
+		{
+			name: "WithLazyRefresh then WithCredentialsFile",
+			opts: func(t *testing.T, saJSON []byte) []Option {
+				p := filepath.Join(t.TempDir(), "sa.json")
+				if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return []Option{WithRSAKey(key), WithLazyRefresh(), WithCredentialsFile(p)}
+			},
+		},
+		{
+			name: "ADC eager",
+			opts: func(t *testing.T, saJSON []byte) []Option {
+				p := filepath.Join(t.TempDir(), "adc.json")
+				if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", p)
+				return []Option{WithRSAKey(key)}
+			},
+		},
+		{
+			name: "ADC lazy",
+			opts: func(t *testing.T, saJSON []byte) []Option {
+				p := filepath.Join(t.TempDir(), "adc.json")
+				if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", p)
+				return []Option{WithRSAKey(key), WithLazyRefresh()}
+			},
+		},
+	}
+
+	windows := []struct {
+		name            string
+		firstExpiresIn  int64
+		wantSyncRefresh bool
+	}{
+		{
+			name:            "within 4m30s-4m00s window refreshes synchronously",
+			firstExpiresIn:  250, // 4m10s
+			wantSyncRefresh: true,
+		},
+		{
+			name:            "within 4m00s-3m45s window refreshes synchronously",
+			firstExpiresIn:  235, // 3m55s
+			wantSyncRefresh: true,
+		},
+		{
+			name:            "within <3m45s stale window refreshes synchronously",
+			firstExpiresIn:  200, // 3m20s
+			wantSyncRefresh: true,
+		},
+		{
+			name:            "at 5m00s stays cached within MDS rotation threshold",
+			firstExpiresIn:  300, // 5m00s
+			wantSyncRefresh: false,
+		},
+	}
+
+	for _, cm := range credModes {
+		for _, w := range windows {
+			t.Run(cm.name+"/"+w.name, func(t *testing.T) {
+				srv := newFakeOAuthServer(t, []fakeOAuthResponse{
+					{accessToken: "tok-1", expiresIn: w.firstExpiresIn},
+					{accessToken: "tok-2", expiresIn: 3600},
+				}, nil)
+
+				d, err := NewDialer(ctx, cm.opts(t, srv.saJSON)...)
+				if err != nil {
+					t.Fatalf("NewDialer failed: %v", err)
+				}
+				defer func() { _ = d.Close() }()
+
+				tok1, err := d.iamTokenProvider.Token(ctx)
+				if err != nil {
+					t.Fatalf("first Token() failed: %v", err)
+				}
+				if tok1.Value != "tok-1" {
+					t.Fatalf("first token = %q, want %q", tok1.Value, "tok-1")
+				}
+
+				tok2, err := d.iamTokenProvider.Token(ctx)
+				if err != nil {
+					t.Fatalf("second Token() failed: %v", err)
+				}
+				if w.wantSyncRefresh {
+					if tok2.Value != "tok-2" {
+						t.Fatalf("second token = %q, want synchronous refresh to %q", tok2.Value, "tok-2")
+					}
+					if got := srv.callCount(); got != 2 {
+						t.Fatalf("token endpoint call count = %d, want 2", got)
+					}
+					// Third call must reuse the freshly cached 1h token.
+					tok3, err := d.iamTokenProvider.Token(ctx)
+					if err != nil {
+						t.Fatalf("third Token() failed: %v", err)
+					}
+					if tok3.Value != "tok-2" || srv.callCount() != 2 {
+						t.Fatalf("third token = %q (calls=%d), want cached tok-2 (calls=2)", tok3.Value, srv.callCount())
+					}
+				} else {
+					if tok2.Value != "tok-1" {
+						t.Fatalf("second token = %q, want cached %q", tok2.Value, "tok-1")
+					}
+					if got := srv.callCount(); got != 1 {
+						t.Fatalf("token endpoint call count = %d, want 1", got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAPITokenProviderRefreshMode(t *testing.T) {
+	ctx := context.Background()
+	key := getTestTokenRSAKey(t)
+
+	t.Run("lazy mode refreshes API token synchronously", func(t *testing.T) {
+		cases := []struct {
+			name string
+			opts func(t *testing.T, saJSON []byte) []Option
+		}{
+			{
+				name: "WithCredentialsJSON then WithLazyRefresh",
+				opts: func(_ *testing.T, saJSON []byte) []Option {
+					return []Option{WithRSAKey(key), WithCredentialsJSON(saJSON), WithLazyRefresh()}
+				},
+			},
+			{
+				name: "WithLazyRefresh then WithCredentialsJSON",
+				opts: func(_ *testing.T, saJSON []byte) []Option {
+					return []Option{WithRSAKey(key), WithLazyRefresh(), WithCredentialsJSON(saJSON)}
+				},
+			},
+			{
+				name: "WithCredentialsFile then WithLazyRefresh",
+				opts: func(t *testing.T, saJSON []byte) []Option {
+					p := filepath.Join(t.TempDir(), "sa.json")
+					if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return []Option{WithRSAKey(key), WithCredentialsFile(p), WithLazyRefresh()}
+				},
+			},
+			{
+				name: "WithLazyRefresh then WithCredentialsFile",
+				opts: func(t *testing.T, saJSON []byte) []Option {
+					p := filepath.Join(t.TempDir(), "sa.json")
+					if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					return []Option{WithRSAKey(key), WithLazyRefresh(), WithCredentialsFile(p)}
+				},
+			},
+			{
+				name: "ADC with WithLazyRefresh",
+				opts: func(t *testing.T, saJSON []byte) []Option {
+					p := filepath.Join(t.TempDir(), "adc.json")
+					if err := os.WriteFile(p, saJSON, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", p)
+					return []Option{WithRSAKey(key), WithLazyRefresh()}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newFakeOAuthServer(t, []fakeOAuthResponse{
+					{accessToken: "api-tok-1", expiresIn: 200}, // < 3m45s default window
+					{accessToken: "api-tok-2", expiresIn: 3600},
+				}, nil)
+
+				d, err := NewDialer(ctx, tc.opts(t, srv.saJSON)...)
+				if err != nil {
+					t.Fatalf("NewDialer failed: %v", err)
+				}
+				defer func() { _ = d.Close() }()
+
+				tok1, err := d.tokenProvider.Token(ctx)
+				if err != nil {
+					t.Fatalf("first Token() failed: %v", err)
+				}
+				if tok1.Value != "api-tok-1" {
+					t.Fatalf("first token = %q, want api-tok-1", tok1.Value)
+				}
+
+				tok2, err := d.tokenProvider.Token(ctx)
+				if err != nil {
+					t.Fatalf("second Token() failed: %v", err)
+				}
+				if tok2.Value != "api-tok-2" {
+					t.Fatalf("second token = %q, want synchronous refresh to api-tok-2", tok2.Value)
+				}
+				if got := srv.callCount(); got != 2 {
+					t.Fatalf("token endpoint call count = %d, want 2", got)
+				}
+			})
+		}
+	})
+
+	t.Run("lazy mode keeps default 3m45s early expiry on API credentials", func(t *testing.T) {
+		srv := newFakeOAuthServer(t, []fakeOAuthResponse{
+			{accessToken: "api-tok-1", expiresIn: 250}, // > 3m45s
+			{accessToken: "api-tok-2", expiresIn: 3600},
+		}, nil)
+
+		d, err := NewDialer(ctx, WithRSAKey(key), WithCredentialsJSON(srv.saJSON), WithLazyRefresh())
+		if err != nil {
+			t.Fatalf("NewDialer failed: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		tok1, err := d.tokenProvider.Token(ctx)
+		if err != nil {
+			t.Fatalf("first Token() failed: %v", err)
+		}
+		tok2, err := d.tokenProvider.Token(ctx)
+		if err != nil {
+			t.Fatalf("second Token() failed: %v", err)
+		}
+		if tok1.Value != "api-tok-1" || tok2.Value != "api-tok-1" || srv.callCount() != 1 {
+			t.Fatalf("got tokens (%q, %q) calls=%d, want cached api-tok-1 with 1 call", tok1.Value, tok2.Value, srv.callCount())
+		}
+	})
+
+	t.Run("eager mode keeps async refresh on API credentials", func(t *testing.T) {
+		req2Started := make(chan struct{})
+		releaseReq2 := make(chan struct{})
+		srv := newFakeOAuthServer(t, []fakeOAuthResponse{
+			{accessToken: "api-tok-1", expiresIn: 200}, // stale (< 3m45s)
+			{accessToken: "api-tok-2", expiresIn: 3600},
+		}, func(call int) {
+			if call == 2 {
+				close(req2Started)
+				<-releaseReq2
+			}
+		})
+
+		d, err := NewDialer(ctx, WithRSAKey(key), WithCredentialsJSON(srv.saJSON))
+		if err != nil {
+			t.Fatalf("NewDialer failed: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		tok1, err := d.tokenProvider.Token(ctx)
+		if err != nil {
+			t.Fatalf("first Token() failed: %v", err)
+		}
+		if tok1.Value != "api-tok-1" {
+			t.Fatalf("first token = %q, want api-tok-1", tok1.Value)
+		}
+
+		// In eager mode, API token refresh is async so the second call returns
+		// the cached token immediately without blocking on releaseReq2.
+		tok2, err := d.tokenProvider.Token(ctx)
+		if err != nil {
+			t.Fatalf("second Token() failed: %v", err)
+		}
+		if tok2.Value != "api-tok-1" {
+			close(releaseReq2)
+			t.Fatalf("second token = %q, want non-blocking stale api-tok-1", tok2.Value)
+		}
+
+		select {
+		case <-req2Started:
+		case <-time.After(5 * time.Second):
+			close(releaseReq2)
+			t.Fatal("timed out waiting for async background API token refresh to start")
+		}
+		close(releaseReq2)
+
+		// Wait for the background refresh to populate the cache cleanly.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			tok3, err := d.tokenProvider.Token(ctx)
+			if err != nil {
+				t.Fatalf("third Token() failed: %v", err)
+			}
+			if tok3.Value == "api-tok-2" {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for async API token refresh to update cache")
+	})
+}
+
+func TestMetricCredentialsSyncRefreshInLazyMode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("lazy mode refreshes metric token synchronously", func(t *testing.T) {
+		srv := newFakeOAuthServer(t, []fakeOAuthResponse{
+			{accessToken: "metric-tok-1", expiresIn: 200}, // < 3m45s
+			{accessToken: "metric-tok-2", expiresIn: 3600},
+		}, nil)
+
+		creds, err := metricCredentials(&dialerConfig{
+			setCredentials:     true,
+			setCredentialsJSON: true,
+			credentialsJSON:    srv.saJSON,
+			lazyRefresh:        true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("metricCredentials failed: %v", err)
+		}
+
+		tok1, err := creds.Token(ctx)
+		if err != nil {
+			t.Fatalf("first Token() failed: %v", err)
+		}
+		if tok1.Value != "metric-tok-1" {
+			t.Fatalf("first token = %q, want metric-tok-1", tok1.Value)
+		}
+
+		tok2, err := creds.Token(ctx)
+		if err != nil {
+			t.Fatalf("second Token() failed: %v", err)
+		}
+		if tok2.Value != "metric-tok-2" {
+			t.Fatalf("second token = %q, want synchronous refresh to metric-tok-2", tok2.Value)
+		}
+		if got := srv.callCount(); got != 2 {
+			t.Fatalf("token endpoint call count = %d, want 2", got)
+		}
+	})
+
+	t.Run("eager mode keeps async refresh on metric credentials", func(t *testing.T) {
+		req2Started := make(chan struct{})
+		releaseReq2 := make(chan struct{})
+		srv := newFakeOAuthServer(t, []fakeOAuthResponse{
+			{accessToken: "metric-tok-1", expiresIn: 200},
+			{accessToken: "metric-tok-2", expiresIn: 3600},
+		}, func(call int) {
+			if call == 2 {
+				close(req2Started)
+				<-releaseReq2
+			}
+		})
+
+		creds, err := metricCredentials(&dialerConfig{
+			setCredentials:     true,
+			setCredentialsJSON: true,
+			credentialsJSON:    srv.saJSON,
+			lazyRefresh:        false,
+		}, nil)
+		if err != nil {
+			t.Fatalf("metricCredentials failed: %v", err)
+		}
+
+		tok1, err := creds.Token(ctx)
+		if err != nil {
+			t.Fatalf("first Token() failed: %v", err)
+		}
+		if tok1.Value != "metric-tok-1" {
+			t.Fatalf("first token = %q, want metric-tok-1", tok1.Value)
+		}
+
+		tok2, err := creds.Token(ctx)
+		if err != nil {
+			t.Fatalf("second Token() failed: %v", err)
+		}
+		if tok2.Value != "metric-tok-1" {
+			close(releaseReq2)
+			t.Fatalf("second token = %q, want non-blocking stale metric-tok-1", tok2.Value)
+		}
+
+		select {
+		case <-req2Started:
+		case <-time.After(5 * time.Second):
+			close(releaseReq2)
+			t.Fatal("timed out waiting for async metric token refresh to start")
+		}
+		close(releaseReq2)
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			tok3, err := creds.Token(ctx)
+			if err != nil {
+				t.Fatalf("third Token() failed: %v", err)
+			}
+			if tok3.Value == "metric-tok-2" {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for async metric token refresh to update cache")
+	})
+}
+
+func TestWithCredentialsOptionErrors(t *testing.T) {
+	ctx := context.Background()
+	key := getTestTokenRSAKey(t)
+
+	badFile := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(badFile, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missingFile := filepath.Join(t.TempDir(), "missing.json")
+
+	tcs := []struct {
+		name string
+		opts []Option
+		env  map[string]string
+	}{
+		{
+			name: "missing credentials file",
+			opts: []Option{WithRSAKey(key), WithCredentialsFile(missingFile)},
+		},
+		{
+			name: "invalid credentials JSON",
+			opts: []Option{WithRSAKey(key), WithCredentialsJSON([]byte("not json"))},
+		},
+		{
+			name: "invalid credentials JSON before WithLazyRefresh",
+			opts: []Option{WithRSAKey(key), WithCredentialsJSON([]byte("not json")), WithLazyRefresh()},
+		},
+		{
+			name: "invalid credentials JSON after WithLazyRefresh",
+			opts: []Option{WithRSAKey(key), WithLazyRefresh(), WithCredentialsJSON([]byte("not json"))},
+		},
+		{
+			name: "invalid credentials file with WithLazyRefresh",
+			opts: []Option{WithRSAKey(key), WithCredentialsFile(badFile), WithLazyRefresh()},
+		},
+		{
+			name: "nil credentials JSON with missing ADC returns ConfigError",
+			opts: []Option{WithRSAKey(key), WithCredentialsJSON(nil)},
+			env:  map[string]string{"GOOGLE_APPLICATION_CREDENTIALS": missingFile},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, err := NewDialer(ctx, tc.opts...)
+			if err == nil {
+				t.Fatal("want ConfigError, got nil")
+			}
+			var cfgErr *errtype.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("want *errtype.ConfigError, got %T: %v", err, err)
+			}
+		})
 	}
 }

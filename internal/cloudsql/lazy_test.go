@@ -17,6 +17,7 @@ package cloudsql
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -386,6 +387,204 @@ func TestLazyRefreshCache_ConnectionInfo_ReleasesLockDuringProbe(t *testing.T) {
 	wg.Wait()
 	if err1 != nil {
 		t.Fatalf("first ConnectionInfo failed: %v", err1)
+	}
+}
+
+type sequenceTokenProvider struct {
+	mu     sync.Mutex
+	tokens []*auth.Token
+	count  int
+}
+
+func (s *sequenceTokenProvider) Token(context.Context) (*auth.Token, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.count
+	s.count++
+	if idx >= len(s.tokens) {
+		return nil, errors.New("unexpected extra Token call")
+	}
+	return s.tokens[idx], nil
+}
+
+func (s *sequenceTokenProvider) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.count
+}
+
+func TestLazyRefreshCache_SyncTokenRefreshProducesFreshCertAndProbe(t *testing.T) {
+	tcs := []struct {
+		name       string
+		initialTTL time.Duration
+	}{
+		{
+			name:       "within 4m00s-3m45s window",
+			initialTTL: RefreshBuffer - 10*time.Second,
+		},
+		{
+			name:       "within <3m45s stale window",
+			initialTTL: 3*time.Minute + 30*time.Second,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now().UTC()
+			certExpiry := now.Add(time.Hour).Truncate(time.Second)
+			inst := mock.NewFakeCSQLInstance(
+				"my-project", "my-region", "my-instance",
+				mock.WithEngineVersion("POSTGRES_15"),
+				mock.WithCertExpiry(certExpiry),
+			)
+			client, cleanup, err := mock.NewSQLAdminService(
+				ctx,
+				mock.InstanceGetSuccess(inst, 2),
+				mock.CreateEphemeralSuccess(inst, 2),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := cleanup(); err != nil {
+					t.Fatalf("SQLAdmin mock cleanup: %v", err)
+				}
+			}()
+
+			serverTLSConfig := &tls.Config{
+				Certificates: []tls.Certificate{{
+					Certificate: [][]byte{inst.Cert.Raw},
+					PrivateKey:  inst.Key,
+				}},
+			}
+			ln, err := tls.Listen("tcp", "127.0.0.1:0", serverTLSConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			startupCh := make(chan *pgproto3.StartupMessage, 2)
+			go func() {
+				for {
+					conn, acceptErr := ln.Accept()
+					if acceptErr != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+						backend := pgproto3.NewBackend(c, c)
+						msg, recvErr := backend.ReceiveStartupMessage()
+						if recvErr != nil {
+							return
+						}
+						if sm, ok := msg.(*pgproto3.StartupMessage); ok {
+							startupCh <- sm
+						}
+						backend.Send(&pgproto3.AuthenticationOk{})
+						_ = backend.Flush()
+						_, _ = backend.Receive()
+					}(conn)
+				}
+			}()
+
+			var probeMu sync.Mutex
+			var probedExpirations []time.Time
+			customDial := func(dctx context.Context, ci ConnectionInfo, _ string) (net.Conn, error) {
+				probeMu.Lock()
+				probedExpirations = append(probedExpirations, ci.Expiration)
+				probeMu.Unlock()
+				var d net.Dialer
+				conn, err := d.DialContext(dctx, "tcp", ln.Addr().String())
+				if err != nil {
+					return nil, err
+				}
+				tlsConn := tls.Client(conn, ci.TLSConfig())
+				if err := tlsConn.HandshakeContext(dctx); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+				return tlsConn, nil
+			}
+
+			tok1Expiry := now.Add(tc.initialTTL)
+			tok2Expiry := now.Add(time.Hour).Truncate(time.Second)
+			rawTP := &sequenceTokenProvider{
+				tokens: []*auth.Token{
+					{Value: "token-1", Expiry: tok1Expiry},
+					{Value: "token-2", Expiry: tok2Expiry},
+				},
+			}
+			tp := auth.NewCachedTokenProvider(rawTP, &auth.CachedTokenProviderOptions{
+				DisableAsyncRefresh: true,
+				ExpireEarly:         RefreshBuffer + 30*time.Second,
+			})
+
+			c := NewLazyRefreshCache(
+				testInstanceConnName(), nullLogger{}, client,
+				RSAKey, 30*time.Second, tp, "", true,
+				customDial,
+			)
+
+			// First ConnectionInfo caches a cert clamped to token-1's near-expiry.
+			ci1, err := c.ConnectionInfo(ctx)
+			if err != nil {
+				t.Fatalf("first ConnectionInfo failed: %v", err)
+			}
+			if !ci1.Expiration.Equal(tok1Expiry) {
+				t.Fatalf("first cert expiration = %v, want %v", ci1.Expiration, tok1Expiry)
+			}
+
+			// Record an IAM principal so the next lazy refresh runs the MCP probe.
+			c.RecordIAMPrincipal("iam-user@example.com", "mydb", "")
+
+			// Second ConnectionInfo triggers a lazy refresh because ci1 is within
+			// RefreshBuffer; the synchronous cachedTokenProvider must return token-2
+			// immediately so both the returned cert and the probe receive a fresh cert.
+			ci2, err := c.ConnectionInfo(ctx)
+			if err != nil {
+				t.Fatalf("second ConnectionInfo failed: %v", err)
+			}
+			if got := rawTP.callCount(); got != 2 {
+				t.Fatalf("token provider call count = %d, want 2", got)
+			}
+			if !ci2.Expiration.After(now.Add(50 * time.Minute)) {
+				t.Fatalf("refreshed cert expiration = %v, want fresh ~1h expiration (> %v)", ci2.Expiration, now.Add(50*time.Minute))
+			}
+
+			select {
+			case sm := <-startupCh:
+				if sm.Parameters["user"] != "iam-user@example.com" || sm.Parameters["database"] != "mydb" {
+					t.Fatalf("unexpected startup params: %v", sm.Parameters)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for lazy refresh probe StartupMessage")
+			}
+
+			probeMu.Lock()
+			gotProbes := append([]time.Time(nil), probedExpirations...)
+			probeMu.Unlock()
+			if len(gotProbes) != 1 {
+				t.Fatalf("probe count = %d, want 1", len(gotProbes))
+			}
+			if !gotProbes[0].Equal(ci2.Expiration) {
+				t.Fatalf("probe received cert expiration %v, want fresh cert expiration %v", gotProbes[0], ci2.Expiration)
+			}
+
+			// Third ConnectionInfo must be served from cache without another API call
+			// or probe.
+			ci3, err := c.ConnectionInfo(ctx)
+			if err != nil {
+				t.Fatalf("third ConnectionInfo failed: %v", err)
+			}
+			if !ci3.Expiration.Equal(ci2.Expiration) {
+				t.Fatalf("third cert expiration = %v, want cached %v", ci3.Expiration, ci2.Expiration)
+			}
+			if got := rawTP.callCount(); got != 2 {
+				t.Fatalf("token provider call count after cached call = %d, want 2", got)
+			}
+		})
 	}
 }
 

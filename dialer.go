@@ -68,6 +68,13 @@ const (
 	// iamLoginScope is the OAuth2 scope used for tokens embedded in the ephemeral
 	// certificate.
 	iamLoginScope = "https://www.googleapis.com/auth/sqlservice.login"
+	// iamEarlyTokenRefresh is how early before an IAM login token expires that
+	// the token provider refreshes it. Setting this greater than
+	// cloudsql.RefreshBuffer (4m) covers the certificate refresh buffer plus
+	// clock skew or cases where cert.NotAfter precedes tok.Expiry, while
+	// keeping it at or below 5m stays within the 5-minute GCE/Cloud Run
+	// metadata server cache rotation threshold.
+	iamEarlyTokenRefresh = cloudsql.RefreshBuffer + 30*time.Second
 	// monitoringWriteScope is the OAuth2 scope required to write time series
 	// to Cloud Monitoring. It is used for the built-in metrics export.
 	monitoringWriteScope = tel.MonitoringWriteScope
@@ -310,22 +317,38 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 		return nil, errUseTokenSource
 	}
 
-	// If callers have not provided a credential source, either explicitly with
-	// WithTokenSource or implicitly with WithCredentialsJSON etc., then use
-	// default credentials
-	if !cfg.setCredentials {
+	// If callers have not provided a credential source, or provided raw JSON
+	// credentials via WithCredentialsJSON / WithCredentialsFile, detect
+	// credentials here after all options (such as WithLazyRefresh) have been
+	// applied.
+	if !cfg.setCredentials || cfg.setCredentialsJSON {
 		c, err := credentials.DetectDefault(&credentials.DetectOptions{
-			Scopes: []string{sqladmin.SqlserviceAdminScope},
+			Scopes:              []string{sqladmin.SqlserviceAdminScope},
+			CredentialsJSON:     cfg.credentialsJSON,
+			DisableAsyncRefresh: cfg.lazyRefresh,
 		})
 		if err != nil {
+			if cfg.setCredentialsJSON {
+				return nil, errtype.NewConfigError(err.Error(), "n/a")
+			}
 			return nil, fmt.Errorf("failed to create default credentials: %w", err)
 		}
 		cfg.authCredentials = c
-		// create second set of credentials, scoped for IAM AuthN login only
+		// Create a second set of credentials scoped for IAM AuthN login only.
+		// Always disable async refresh and refresh before cloudsql.RefreshBuffer
+		// so certificate refreshes in both lazy and eager modes synchronously
+		// fetch a fresh login token rather than reusing a stale token or
+		// spawning a background refresh goroutine.
 		scoped, err := credentials.DetectDefault(&credentials.DetectOptions{
-			Scopes: []string{iamLoginScope},
+			Scopes:              []string{iamLoginScope},
+			CredentialsJSON:     cfg.credentialsJSON,
+			DisableAsyncRefresh: true,
+			EarlyTokenRefresh:   iamEarlyTokenRefresh,
 		})
 		if err != nil {
+			if cfg.setCredentialsJSON {
+				return nil, errtype.NewConfigError(err.Error(), "n/a")
+			}
 			return nil, fmt.Errorf("failed to create scoped credentials: %w", err)
 		}
 		cfg.iamLoginTokenProvider = scoped.TokenProvider
@@ -532,10 +555,11 @@ func newMetricClient(ctx context.Context, cfg *dialerConfig, apiTP auth.TokenPro
 // googleapis.com, which would fail that check for every export in a
 // non-default universe.
 func metricCredentials(cfg *dialerConfig, apiTP auth.TokenProvider) (*auth.Credentials, error) {
-	if !cfg.setCredentials || cfg.credentialsJSON != nil {
+	if !cfg.setCredentials || cfg.credentialsJSON != nil || cfg.setCredentialsJSON {
 		c, err := credentials.DetectDefault(&credentials.DetectOptions{
-			Scopes:          []string{monitoringWriteScope},
-			CredentialsJSON: cfg.credentialsJSON,
+			Scopes:              []string{monitoringWriteScope},
+			CredentialsJSON:     cfg.credentialsJSON,
+			DisableAsyncRefresh: cfg.lazyRefresh,
 			// Only an explicit WithUniverseDomain is passed through. The
 			// option overrides the universe_domain found in the credential
 			// file, so passing the googleapis.com default here would strip a

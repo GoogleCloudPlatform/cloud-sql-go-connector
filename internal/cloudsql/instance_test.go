@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/cloudsqlconn/errtype"
 	"cloud.google.com/go/cloudsqlconn/instance"
 	"cloud.google.com/go/cloudsqlconn/internal/mock"
@@ -1386,5 +1387,97 @@ func TestProbeInstanceConnection_BoundedEOFDrainAfterTerminate(t *testing.T) {
 	mu.Unlock()
 	if len(got) != 2 || got[0] != "u1@example.com" || got[1] != "u2@example.com" {
 		t.Fatalf("probed users = %v, want [u1@example.com u2@example.com]", got)
+	}
+}
+
+func TestRefreshAheadCache_SyncTokenRefreshDoesNotLoop(t *testing.T) {
+	tcs := []struct {
+		name       string
+		initialTTL time.Duration
+	}{
+		{
+			name:       "at 4m00s refresh boundary",
+			initialTTL: RefreshBuffer + 50*time.Millisecond,
+		},
+		{
+			name:       "within <3m45s stale window",
+			initialTTL: 3*time.Minute + 30*time.Second,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now().UTC()
+			certExpiry := now.Add(time.Hour).Truncate(time.Second)
+			inst := mock.NewFakeCSQLInstance(
+				"my-project", "my-region", "my-instance",
+				mock.WithEngineVersion("POSTGRES_15"),
+				mock.WithCertExpiry(certExpiry),
+			)
+			client, cleanup, err := mock.NewSQLAdminService(
+				ctx,
+				mock.InstanceGetSuccess(inst, 2),
+				mock.CreateEphemeralSuccess(inst, 2),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := cleanup(); err != nil {
+					t.Fatalf("SQLAdmin mock cleanup: %v", err)
+				}
+			}()
+
+			tok1Expiry := now.Add(tc.initialTTL)
+			tok2Expiry := now.Add(time.Hour).Truncate(time.Second)
+			rawTP := &sequenceTokenProvider{
+				tokens: []*auth.Token{
+					{Value: "token-1", Expiry: tok1Expiry},
+					{Value: "token-2", Expiry: tok2Expiry},
+				},
+			}
+			tp := auth.NewCachedTokenProvider(rawTP, &auth.CachedTokenProviderOptions{
+				DisableAsyncRefresh: true,
+				ExpireEarly:         RefreshBuffer + 30*time.Second,
+			})
+
+			i := NewRefreshAheadCache(
+				testInstanceConnName(), nullLogger{}, client,
+				RSAKey, 30*time.Second, tp, "", true, nil,
+			)
+			defer i.Close()
+
+			// Refresh #1 obtains token-1 (near RefreshBuffer) and schedules
+			// Refresh #2 at T_tok - RefreshBuffer (or immediately). Because the
+			// token provider refreshes synchronously before RefreshBuffer,
+			// Refresh #2 must obtain token-2 on the very first refresh cycle
+			// instead of looping with the old token.
+			deadline := time.Now().Add(5 * time.Second)
+			var ci ConnectionInfo
+			for time.Now().Before(deadline) {
+				ci, err = i.ConnectionInfo(ctx)
+				if err != nil {
+					t.Fatalf("ConnectionInfo failed: %v", err)
+				}
+				if ci.Expiration.After(now.Add(50 * time.Minute)) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !ci.Expiration.After(now.Add(50 * time.Minute)) {
+				t.Fatalf("timed out waiting for fresh cert expiration; last expiration = %v (token calls = %d)", ci.Expiration, rawTP.callCount())
+			}
+
+			// Verify the next scheduled refresh is ~30m away (not immediate) and
+			// no extra refreshes occur.
+			if nextDelay := refreshDuration(time.Now(), ci.Expiration); nextDelay < 25*time.Minute {
+				t.Fatalf("next refresh duration = %v, want >= 25m", nextDelay)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if got := rawTP.callCount(); got != 2 {
+				t.Fatalf("token provider call count = %d, want 2 (no extra refresh loop)", got)
+			}
+		})
 	}
 }
