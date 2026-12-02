@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.27.2](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.1...v1.27.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* synchronously refresh IAM login tokens and lazy-mode credentials ([#1263](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1263)) ([e7517d9](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/e7517d9436af94b6d8d931dd560859279841eed7)), refs [#1234](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1234)
+* update dependencies to latest ([#1254](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1254)) ([3e3ae3d](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/3e3ae3de5322fc8271d1524e612bb150eb03afdd))
+* update dependencies to latest ([#1258](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1258)) ([17c1d9a](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/17c1d9a349340bdb67781cd2fa1226a815ff4e68))
+* update dependencies to latest ([#1262](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1262)) ([ff20e88](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/ff20e8841a571572e3f31308319969da10b80528))
+* update dependencies to latest ([#1265](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1265)) ([df2758e](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/df2758e71b2490019ce8beaf5d078cca8747c47f))
+* update dependencies to latest ([#1270](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1270)) ([1babd39](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/1babd398f82d240b69178e8d4e8b4ca52de80ee5))
+
 ## [1.27.1](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.0...v1.27.1) (2026-11-23)
 
 
