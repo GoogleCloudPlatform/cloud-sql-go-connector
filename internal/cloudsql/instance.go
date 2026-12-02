@@ -36,9 +36,9 @@ import (
 )
 
 const (
-	// the refresh bufferPool is the amount of time before a refresh operation's
+	// RefreshBuffer is the amount of time before a refresh operation's
 	// certificate expires that a new refresh operation begins.
-	refreshBuffer = 4 * time.Minute
+	RefreshBuffer = 4 * time.Minute
 
 	// refreshInterval is the amount of time between refresh attempts as
 	// enforced by the rate limiter.
@@ -445,12 +445,12 @@ func refreshDuration(now, certExpiry time.Time) time.Duration {
 	d := certExpiry.Sub(now.Round(0))
 	if d < time.Hour {
 		// Something is wrong with the certificate, refresh now.
-		if d < refreshBuffer {
+		if d < RefreshBuffer {
 			return 0
 		}
 		// Otherwise wait until 4 minutes before expiration for next
 		// refresh cycle.
-		return d - refreshBuffer
+		return d - RefreshBuffer
 	}
 	return d / 2
 }

@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/auth"
-	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/oauth2adapt"
 	"cloud.google.com/go/cloudsqlconn/debug"
 	"cloud.google.com/go/cloudsqlconn/errtype"
@@ -77,6 +76,7 @@ type dialerConfig struct {
 	computePlatform                 string
 	setAdminAPIEndpoint             bool
 	setCredentials                  bool
+	setCredentialsJSON              bool
 	setHTTPClient                   bool
 	setTokenSource                  bool
 	setIAMAuthNTokenSource          bool
@@ -140,27 +140,9 @@ func WithCredentialsFile(filename string) Option {
 // or refresh token JSON credentials to be used as the basis for authentication.
 func WithCredentialsJSON(b []byte) Option {
 	return func(d *dialerConfig) {
-		c, err := credentials.DetectDefault(&credentials.DetectOptions{
-			Scopes:          []string{sqladmin.SqlserviceAdminScope},
-			CredentialsJSON: b,
-		})
-		if err != nil {
-			d.err = errtype.NewConfigError(err.Error(), "n/a")
-			return
-		}
-		d.authCredentials = c
-		// Create another set of credentials scoped to login only
-		scoped, err := credentials.DetectDefault(&credentials.DetectOptions{
-			Scopes:          []string{iamLoginScope},
-			CredentialsJSON: b,
-		})
-		if err != nil {
-			d.err = errtype.NewConfigError(err.Error(), "n/a")
-			return
-		}
-		d.iamLoginTokenProvider = scoped.TokenProvider
 		d.credentialsJSON = b
 		d.setCredentials = true
+		d.setCredentialsJSON = true
 	}
 }
 
@@ -333,8 +315,18 @@ func WithIAMAuthNTokenSources(apiTS, iamLoginTS oauth2.TokenSource) Option {
 // WithCredentials returns an Option that specifies an OAuth2 token source to be
 // used as the basis for authentication.
 //
-// When Auth IAM AuthN is enabled, use WithIAMAuthNTokenSources to set the token
-// source for login tokens separately from the API client token source.
+// When Auth IAM AuthN is enabled, use WithIAMAuthNTokenSources or
+// WithIAMAuthNCredentials to set the token source for login tokens separately
+// from the API client token source.
+//
+// The connector cannot override the token caching settings of caller-supplied
+// *auth.Credentials (auth.NewCachedTokenProvider is a no-op on already-cached
+// providers). When using WithLazyRefresh, configure DisableAsyncRefresh: true
+// in credentials.DetectOptions when creating the credentials so that token
+// refreshes do not spawn background goroutines outside of request contexts.
+// If supplying IAM AuthN credentials (via WithIAMAuthNCredentials), also
+// configure EarlyTokenRefresh of at least 4m30s (exceeding the 4m certificate
+// refresh buffer).
 //
 // You may only use one of the following options:
 // WithIAMAuthNCredentials, WithIAMAuthNTokenSources, WithCredentials, WithTokenSource
@@ -357,6 +349,16 @@ func WithCredentials(c *auth.Credentials) Option {
 // The IAM AuthN token source on the other hand should only have:
 //
 //  1. https://www.googleapis.com/auth/sqlservice.login.
+//
+// The connector cannot override the token caching settings of caller-supplied
+// *auth.Credentials (auth.NewCachedTokenProvider is a no-op on already-cached
+// providers). When creating iamCreds, configure DisableAsyncRefresh: true and
+// EarlyTokenRefresh of at least 4m30s (exceeding the 4m certificate refresh
+// buffer) in credentials.DetectOptions so that certificate refreshes
+// synchronously obtain a fresh login token rather than reusing a stale token.
+// When using WithLazyRefresh, also configure DisableAsyncRefresh: true on
+// apiCreds so that API token refreshes do not spawn background goroutines
+// outside of request contexts.
 //
 // Prefer this option over WithTokenSource or WithCredentials when using IAM AuthN which does not
 // distinguish between the two token sources.
@@ -582,6 +584,17 @@ func WithContextDebugLogger(l debug.ContextLogger) Option {
 // environments where the CPU may be throttled, thus preventing a background
 // goroutine from running consistently (e.g., in Cloud Run the CPU is throttled
 // outside of a request context causing the background refresh to fail).
+//
+// When credentials are detected by the connector (Application Default
+// Credentials, WithCredentialsFile, or WithCredentialsJSON), WithLazyRefresh
+// also configures synchronous token refresh so that token refreshes do not
+// spawn background goroutines. The connector cannot override the token caching
+// settings of caller-supplied *auth.Credentials passed via WithCredentials or
+// WithIAMAuthNCredentials (auth.NewCachedTokenProvider is a no-op on
+// already-cached providers); callers supplying their own *auth.Credentials
+// should configure DisableAsyncRefresh: true (and EarlyTokenRefresh of at least
+// 4m30s for IAM AuthN login credentials, exceeding the 4m certificate refresh
+// buffer) when creating them.
 func WithLazyRefresh() Option {
 	return func(d *dialerConfig) {
 		d.lazyRefresh = true
