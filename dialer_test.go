@@ -812,6 +812,7 @@ func TestDialerRemovesInvalidInstancesFromCache(t *testing.T) {
 				info: cloudsql.NewConnectionInfo(
 					instance.ConnName{},
 					"",
+					nil,
 					"GOOGLE_MANAGED_INTERNAL_CA",
 					"",
 					map[string][]string{
@@ -1601,6 +1602,85 @@ func TestDialerChecksSubjectAlternativeNameAndFails(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(err), "tls: failed to verify certificate") {
 		t.Fatal("want error containing `tls: failed to verify certificate`. Got: ", err)
+	}
+}
+
+func TestDialerChecksCustomSubjectAlternativeNamesAndSucceeds(t *testing.T) {
+	inst := mock.NewFakeCSQLInstance(
+		"my-project", "my-region", "my-instance",
+		mock.WithDNSMapping("abc123.us-central1.sql.goog", "INSTANCE", "PUBLIC"),
+		mock.WithCustomSANs("custom-san.example.com"),
+		mock.WithServerCAMode("CUSTOMER_MANAGED_CAS_CA"),
+	)
+
+	d := setupDialer(t, setupConfig{
+		testInstance: inst,
+		reqs: []*mock.Request{
+			mock.InstanceGetSuccess(inst, 1),
+			mock.CreateEphemeralSuccess(inst, 1),
+		},
+		dialerOptions: []Option{
+			withMockDNSResolver(&mockNetResolver{
+				txtEntries: map[string]string{
+					"custom-san.example.com": "my-project:my-region:my-instance",
+				},
+			}),
+			WithTokenSource(mock.EmptyTokenSource{}),
+			WithDNSResolver(),
+		},
+	})
+
+	testSuccessfulDial(context.Background(), t, d, "custom-san.example.com")
+}
+
+func TestDialerRejectsUnverifiedDomainNameUnderSharedCASCA(t *testing.T) {
+	for _, caMode := range []string{"GOOGLE_MANAGED_CAS_CA", "CUSTOMER_MANAGED_CAS_CA"} {
+		t.Run(caMode, func(t *testing.T) {
+			victim := mock.NewFakeCSQLInstance(
+				"my-project", "my-region", "victim-instance",
+				mock.WithDNSMapping("victim.my-region.sql.goog", "INSTANCE", "PUBLIC"),
+				mock.WithServerCAMode(caMode),
+			)
+			// Attacker instance shares the same CAS CA pool and legitimately
+			// owns attacker.example.com as a SAN on its server certificate.
+			attacker := mock.NewFakeCSQLInstance(
+				"my-project", "my-region", "attacker-instance",
+				mock.WithDNSMapping("attacker.example.com", "INSTANCE", "PUBLIC"),
+				mock.WithServerCAMode(caMode),
+				mock.WithSharedCA(victim),
+			)
+
+			// Start server proxy serving attacker's certificate (valid under
+			// the shared CAS CA with SAN=attacker.example.com) while Admin API
+			// metadata is served for victim.
+			d := setupDialer(t, setupConfig{
+				testInstance: attacker,
+				reqs: []*mock.Request{
+					mock.InstanceGetSuccess(victim, 1),
+					mock.CreateEphemeralSuccess(victim, 1),
+				},
+				dialerOptions: []Option{
+					withMockDNSResolver(&mockNetResolver{
+						txtEntries: map[string]string{
+							"attacker.example.com": "my-project:my-region:victim-instance",
+						},
+						hostEntries: map[string]string{
+							"attacker.example.com": "127.0.0.1",
+						},
+					}),
+					WithTokenSource(mock.EmptyTokenSource{}),
+					WithDNSResolver(),
+				},
+			})
+
+			_, err := d.Dial(context.Background(), "attacker.example.com")
+			if err == nil {
+				t.Fatal("want dial error for unverified domain name under shared CAS CA, got nil")
+			}
+			if !strings.Contains(fmt.Sprint(err), "not in authorized DNS names") {
+				t.Fatalf("want error mentioning unauthorized DNS name, got: %v", err)
+			}
+		})
 	}
 }
 

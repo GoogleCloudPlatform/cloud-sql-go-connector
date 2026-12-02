@@ -240,7 +240,9 @@ func TestDNSInstanceNameResolver_Lookup_Success_CnameChainTxt(t *testing.T) {
 	dnsName := "name1.example.com"
 	cname2 := "name2.example.com"
 	cname3 := "name3.example.com"
-	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", cname3)
+	// Preserves originally configured dnsName so TLS verification always
+	// validates the user-configured domain rather than an untrusted CNAME target.
+	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", dnsName)
 
 	r := dnsInstanceConnectionNameResolver{
 		dnsResolver: &fakeResolver{

@@ -84,6 +84,10 @@ const (
 	// defaultUniverseDomain is the default value for universe domain.
 	// Universe domain is the default service domain for a given Cloud universe.
 	defaultUniverseDomain = "googleapis.com"
+	// sqlDataDomainCacheTTL bounds how long authoritative DNS names fetched via
+	// GetConnectSettings for DNS-resolved SQL_DATA / ConnectTunnel connections
+	// are cached before re-fetching.
+	sqlDataDomainCacheTTL = 5 * time.Minute
 )
 
 var (
@@ -184,6 +188,11 @@ type sqlDataConnState struct {
 	backoffCounter int
 }
 
+type cachedDNSNames struct {
+	names  []string
+	expiry time.Time
+}
+
 // A Dialer is used to create connections to Cloud SQL instances.
 //
 // Use NewDialer to initialize a Dialer.
@@ -191,6 +200,7 @@ type Dialer struct {
 	lock             sync.RWMutex
 	cache            map[cacheKey]*monitoredCache
 	sqlDataConnState map[cacheKey]*sqlDataConnState
+	sqlDataDNSNames  map[cacheKey]cachedDNSNames
 	keyGenerator     *keyGenerator
 	refreshTimeout   time.Duration
 	// closing is set by the first call to Close, which then closes closed.
@@ -503,6 +513,7 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 	d := &Dialer{
 		closed:                          make(chan struct{}),
 		sqlDataConnState:                make(map[cacheKey]*sqlDataConnState),
+		sqlDataDNSNames:                 make(map[cacheKey]cachedDNSNames),
 		cache:                           make(map[cacheKey]*monitoredCache),
 		lazyRefresh:                     cfg.lazyRefresh,
 		enableBuiltInMetrics:            cfg.enableBuiltInMetrics,
@@ -883,8 +894,58 @@ func recordDialFailure(ctx context.Context, mr tel.MetricRecorder, attrs tel.Att
 	mr.RecordOpenConnectionCount(ctx, attrs)
 }
 
+// verifySQLDataDomainName verifies that a DNS-resolved domain name is listed
+// in the target instance's authoritative Admin API ConnectSettings metadata
+// before opening a SQL_DATA / ConnectTunnel stream. This prevents DNS TXT/CNAME
+// poisoning from redirecting SQL_DATA sessions to an unauthorized instance.
+func (d *Dialer) verifySQLDataDomainName(ctx context.Context, cn instance.ConnName) error {
+	if !cn.HasDomainName() {
+		return nil
+	}
+	instKey := cacheKey{
+		project: cn.Project(),
+		region:  cn.Region(),
+		name:    cn.Name(),
+	}
+	now := time.Now()
+	d.lock.RLock()
+	cached, ok := d.sqlDataDNSNames[instKey]
+	d.lock.RUnlock()
+	if ok && now.Before(cached.expiry) && cloudsql.IsAllowedDNSName(cn.DomainName(), cached.names) {
+		return nil
+	}
+
+	names, err := cloudsql.FetchAuthoritativeDNSNames(ctx, d.sqladmin, cn)
+	if err != nil {
+		return err
+	}
+	if !cloudsql.IsAllowedDNSName(cn.DomainName(), names) {
+		return errtype.NewDialError(
+			fmt.Sprintf("domain name %q is not in authorized DNS names for instance", cn.DomainName()),
+			cn.String(),
+			nil,
+		)
+	}
+
+	d.lock.Lock()
+	if d.sqlDataDNSNames == nil {
+		d.sqlDataDNSNames = make(map[cacheKey]cachedDNSNames)
+	}
+	d.sqlDataDNSNames[instKey] = cachedDNSNames{
+		names:  names,
+		expiry: time.Now().Add(sqlDataDomainCacheTTL),
+	}
+	d.lock.Unlock()
+	return nil
+}
+
 // connectSQLDataService dials a connection through the SqlDataService.
 func (d *Dialer) connectSQLDataService(ctx context.Context, cn instance.ConnName, cfg dialConfig, startTime time.Time, mr tel.MetricRecorder, attrs tel.Attributes) (net.Conn, error) {
+	if cn.HasDomainName() {
+		if err := d.verifySQLDataDomainName(ctx, cn); err != nil {
+			return nil, err
+		}
+	}
 	key := createKey(cn)
 	onResourceExhausted := func(err error) {
 		d.lock.RLock()

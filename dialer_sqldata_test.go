@@ -22,6 +22,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1336,4 +1337,181 @@ func TestDialerWithSqlData_UniverseDomain(t *testing.T) {
 			}
 		})
 	}
+}
+
+type staticDomainResolver struct {
+	cn instance.ConnName
+}
+
+func (r staticDomainResolver) Resolve(_ context.Context, _ string) (instance.ConnName, error) {
+	return r.cn, nil
+}
+
+func TestDialerWithSqlData_DomainVerification(t *testing.T) {
+	ctx := context.Background()
+
+	echoHandler := func(streamCalled *atomic.Int32) func(sqlpb.SqlDataService_StreamSqlDataServer) error {
+		return func(stream sqlpb.SqlDataService_StreamSqlDataServer) error {
+			streamCalled.Add(1)
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			for {
+				req, err := stream.Recv()
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if data := req.GetData(); data != nil {
+					if err := stream.Send(&sqlpb.StreamSqlDataResponse{
+						Message: &sqlpb.StreamSqlDataResponse_Data{
+							Data: &sqlpb.DataPacket{Data: data.GetData()},
+						},
+					}); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	t.Run("authorized domain succeeds and caches metadata", func(t *testing.T) {
+		var streamCalls atomic.Int32
+		addr, cleanupServer := startMockServer(t, echoHandler(&streamCalls))
+		defer cleanupServer()
+
+		inst := mock.NewFakeCSQLInstance("proj", "reg", "inst",
+			mock.WithDNSMapping("write.cluster.global.sql-psc.goog.", "CLUSTER", "PRIVATE_SERVICE_CONNECT"),
+		)
+		// Expect exactly 1 Connect.Get call across 2 dials (second dial hits cache).
+		client, cleanupAPI, err := mock.NewSQLAdminService(ctx, mock.InstanceGetSuccess(inst, 1))
+		if err != nil {
+			t.Fatalf("NewSQLAdminService failed: %v", err)
+		}
+		defer func() {
+			if err := cleanupAPI(); err != nil {
+				t.Errorf("API cleanup error: %v", err)
+			}
+		}()
+
+		cn, err := instance.ParseConnNameWithDomainName("proj:reg:inst", "write.cluster.global.sql-psc.goog")
+		if err != nil {
+			t.Fatalf("ParseConnNameWithDomainName failed: %v", err)
+		}
+
+		d, err := NewDialer(ctx,
+			WithTokenSource(mock.EmptyTokenSource{}),
+			WithResolver(staticDomainResolver{cn: cn}),
+			WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
+		)
+		if err != nil {
+			t.Fatalf("NewDialer failed: %v", err)
+		}
+		defer d.Close()
+		d.sqladmin = client
+
+		for i := 0; i < 2; i++ {
+			conn, err := d.Dial(ctx, "write.cluster.global.sql-psc.goog", WithConnectTunnel())
+			if err != nil {
+				t.Fatalf("Dial %d failed: %v", i, err)
+			}
+			msg := []byte("ping")
+			if _, err := conn.Write(msg); err != nil {
+				conn.Close()
+				t.Fatalf("Write %d failed: %v", i, err)
+			}
+			buf := make([]byte, len(msg))
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				conn.Close()
+				t.Fatalf("Read %d failed: %v", i, err)
+			}
+			conn.Close()
+		}
+		if streamCalls.Load() != 2 {
+			t.Fatalf("expected 2 StreamSqlData calls, got %d", streamCalls.Load())
+		}
+	})
+
+	t.Run("unauthorized domain rejected before opening StreamSqlData", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			domain     string
+			dialOpt    DialOption
+			customSANs []string
+			caMode     string
+		}{
+			{
+				name:    "poisoned write endpoint over SQLData",
+				domain:  "write.victim.global.sql-psc.goog",
+				dialOpt: WithSQLData(),
+				caMode:  "GOOGLE_MANAGED_INTERNAL_CA",
+			},
+			{
+				name:       "spoofed Google-managed custom SAN over ConnectTunnel",
+				domain:     "write.victim.global.sql-psc.goog",
+				dialOpt:    WithConnectTunnel(),
+				customSANs: []string{"write.victim.global.sql-psc.goog"},
+				caMode:     "CUSTOMER_MANAGED_CAS_CA",
+			},
+			{
+				name:    "unauthorized custom domain over SQLData internal CA",
+				domain:  "db.victim.example.com",
+				dialOpt: WithSQLData(),
+				caMode:  "GOOGLE_MANAGED_INTERNAL_CA",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				var streamCalls atomic.Int32
+				addr, cleanupServer := startMockServer(t, echoHandler(&streamCalls))
+				defer cleanupServer()
+
+				inst := mock.NewFakeCSQLInstance("attacker-proj", "reg", "rogue-inst",
+					mock.WithServerCAMode(tc.caMode),
+					mock.WithDNS("rogue.12345.reg.sql-psc.goog"),
+					mock.WithCustomSANs(tc.customSANs...),
+				)
+				client, cleanupAPI, err := mock.NewSQLAdminService(ctx, mock.InstanceGetSuccess(inst, 1))
+				if err != nil {
+					t.Fatalf("NewSQLAdminService failed: %v", err)
+				}
+				defer func() {
+					if err := cleanupAPI(); err != nil {
+						t.Errorf("API cleanup error: %v", err)
+					}
+				}()
+
+				cn, err := instance.ParseConnNameWithDomainName("attacker-proj:reg:rogue-inst", tc.domain)
+				if err != nil {
+					t.Fatalf("ParseConnNameWithDomainName failed: %v", err)
+				}
+
+				d, err := NewDialer(ctx,
+					WithTokenSource(mock.EmptyTokenSource{}),
+					WithResolver(staticDomainResolver{cn: cn}),
+					WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
+				)
+				if err != nil {
+					t.Fatalf("NewDialer failed: %v", err)
+				}
+				defer d.Close()
+				d.sqladmin = client
+
+				conn, err := d.Dial(ctx, tc.domain, tc.dialOpt)
+				if err == nil {
+					conn.Close()
+					t.Fatalf("expected Dial to reject unauthorized domain %q, got nil error", tc.domain)
+				}
+				if !strings.Contains(err.Error(), "not in authorized DNS names") {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if streamCalls.Load() != 0 {
+					t.Fatalf("expected 0 StreamSqlData calls on unauthorized domain, got %d", streamCalls.Load())
+				}
+			})
+		}
+	})
 }

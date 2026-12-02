@@ -26,8 +26,10 @@ import (
 var (
 	// Instance connection name is the format <PROJECT>:<REGION>:<INSTANCE>
 	// Additionally, we have to support legacy "domain-scoped" projects
-	// (e.g. "google.com:PROJECT")
-	connNameRegex = regexp.MustCompile("([^:]+(:[^:]+)?):([^:]+):([^:]+)")
+	// (e.g. "google.com:PROJECT"). Anchored and restricted to valid identifier
+	// characters to prevent Admin API URL path/query/fragment injection from
+	// untrusted DNS TXT records.
+	connNameRegex = regexp.MustCompile(`^((?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*:)?([a-zA-Z0-9_-]+)):([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)$`)
 	// The domain name pattern in accordance with RFC 1035, RFC 1123 and RFC 2181.
 	domainNameRegex = regexp.MustCompile(`^(?:[_a-z0-9](?:[_a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)?$`)
 

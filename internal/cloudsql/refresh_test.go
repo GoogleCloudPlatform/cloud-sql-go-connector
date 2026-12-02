@@ -28,6 +28,7 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/cloudsqlconn/errtype"
 	"cloud.google.com/go/cloudsqlconn/internal/mock"
+	sqladmin "google.golang.org/api/sqladmin/v1beta4"
 )
 
 const testDialerID = "some-dialer-id"
@@ -137,6 +138,54 @@ func TestRefreshForCASInstances(t *testing.T) {
 	}
 	if len(rr.ServerCACert) < 2 {
 		t.Fatalf("number of server cert mismatch, want 2, got %d", len(rr.ServerCACert))
+	}
+}
+
+func TestRefreshCollectsAuthoritativeDNSNames(t *testing.T) {
+	cn := testInstanceConnName()
+	inst := mock.NewFakeCSQLInstance(
+		cn.Project(), cn.Region(), cn.Name(),
+		mock.WithPublicIP("127.0.0.1"),
+		mock.WithServerCAMode("CUSTOMER_MANAGED_CAS_CA"),
+		mock.WithDNS("legacy.us-central1.sql.goog."),
+		mock.WithDNSMapping("psc.us-central1.sql-psc.goog", "INSTANCE", "PRIVATE_SERVICE_CONNECT"),
+		mock.WithDNSMapping("write.us-central1.sql-psc.goog.", "CLUSTER", "PRIVATE_SERVICE_CONNECT"),
+		mock.WithCustomSANs("custom1.example.com", "custom2.example.com"),
+		mock.WithCertExpiry(time.Now().Add(time.Hour).UTC().Round(time.Second)),
+	)
+	client, cleanup, err := mock.NewSQLAdminService(
+		context.Background(),
+		mock.InstanceGetSuccess(inst, 1),
+		mock.CreateEphemeralSuccess(inst, 1),
+	)
+	if err != nil {
+		t.Fatalf("failed to create test SQL admin service: %s", err)
+	}
+	defer func() {
+		if err := cleanup(); err != nil {
+			t.Fatalf("%v", err)
+		}
+	}()
+
+	r := newAdminAPIClient(nullLogger{}, client, RSAKey, nil, testDialerID)
+	rr, err := r.ConnectionInfo(context.Background(), cn, false)
+	if err != nil {
+		t.Fatalf("ConnectionInfo unexpectedly failed: %v", err)
+	}
+
+	for _, want := range []string{
+		"psc.us-central1.sql-psc.goog",
+		"write.us-central1.sql-psc.goog",
+		"legacy.us-central1.sql.goog",
+		"custom1.example.com",
+		"custom2.example.com",
+	} {
+		if !isAllowedDNSName(want, rr.DNSNames) {
+			t.Errorf("expected %q in authoritative DNSNames %v", want, rr.DNSNames)
+		}
+	}
+	if isAllowedDNSName("unauthorized.example.com", rr.DNSNames) {
+		t.Errorf("unexpected unauthorized.example.com in DNSNames %v", rr.DNSNames)
 	}
 }
 
@@ -619,5 +668,42 @@ func TestRefreshPSCAutoDNS_WithTrailingDots(t *testing.T) {
 	}
 	if rr.DNSName != wantDNS1 {
 		t.Errorf("want serverName/DNSName to be %q, got %q", wantDNS1, rr.DNSName)
+	}
+}
+
+func TestCollectAuthoritativeDNSNames_FiltersGoogleManagedCustomSANs(t *testing.T) {
+	db := &sqladmin.ConnectSettings{
+		DnsName: "legacy.us-central1.sql.goog.",
+		DnsNames: []*sqladmin.DnsNameMapping{
+			{Name: "attacker.proj.us-central1.sql-psc.goog"},
+		},
+		CustomSubjectAlternativeNames: []string{
+			"db.customer.example.com",
+			"cluster1.victimproj.global.sql-psc.goog",
+			"primary.grp.victimproj.global.sql-psa.goog.",
+			"primary.grp.victimproj.global.sql-psa-autopush.goog",
+			"VICTIM.US-CENTRAL1.SQL.GOOG",
+		},
+	}
+
+	got := collectAuthoritativeDNSNames(db)
+	if !isAllowedDNSName("attacker.proj.us-central1.sql-psc.goog", got) {
+		t.Errorf("expected DnsNames entry to be allowed, got %v", got)
+	}
+	if !isAllowedDNSName("legacy.us-central1.sql.goog", got) {
+		t.Errorf("expected legacy DnsName entry to be allowed, got %v", got)
+	}
+	if !isAllowedDNSName("db.customer.example.com", got) {
+		t.Errorf("expected non-Google custom SAN to be allowed, got %v", got)
+	}
+	for _, spoofed := range []string{
+		"cluster1.victimproj.global.sql-psc.goog",
+		"primary.grp.victimproj.global.sql-psa.goog",
+		"primary.grp.victimproj.global.sql-psa-autopush.goog",
+		"victim.us-central1.sql.goog",
+	} {
+		if isAllowedDNSName(spoofed, got) {
+			t.Errorf("expected Google-managed custom SAN %q to be filtered out, got %v", spoofed, got)
+		}
 	}
 }

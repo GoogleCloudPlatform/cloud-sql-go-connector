@@ -109,7 +109,7 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 		}
 
 		// Attempt to query a TXT record
-		cn, txtErr = r.queryDNS(ctx, current)
+		cn, txtErr = r.queryDNS(ctx, current, icn)
 		if txtErr == nil {
 			return cn, nil
 		}
@@ -148,13 +148,13 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 //   - The domain name resolves to 2 or more DNS record - return first valid
 //     record when sorted by priority: lowest value first, then by target:
 //     alphabetically.
-func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, domainName string) (instance.ConnName, error) {
+func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, lookupDomain, configuredDomain string) (instance.ConnName, error) {
 	// Attempt to query the TXT records.
 	// This could return a partial error where both err != nil && len(records) > 0.
-	records, err := r.dnsResolver.LookupTXT(ctx, domainName)
+	records, err := r.dnsResolver.LookupTXT(ctx, lookupDomain)
 	// If resolve failed and no records were found, return the error.
 	if err != nil {
-		return instance.ConnName{}, fmt.Errorf("unable to resolve TXT record for %q: %w", domainName, err)
+		return instance.ConnName{}, fmt.Errorf("unable to resolve TXT record for %q: %w", lookupDomain, err)
 	}
 
 	// Process the records returning the first valid TXT record.
@@ -167,10 +167,12 @@ func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, domain
 	var perr error
 	// Attempt to parse records, returning the first valid record.
 	for _, record := range records {
-		// Parse the target as a CN
-		cn, parseErr := instance.ParseConnNameWithDomainName(record, domainName)
+		// Parse the target as a CN while preserving the originally configured
+		// domain name so TLS verification always validates the user-configured
+		// domain rather than an untrusted CNAME target.
+		cn, parseErr := instance.ParseConnNameWithDomainName(record, configuredDomain)
 		if parseErr != nil {
-			perr = fmt.Errorf("unable to parse TXT for %q -> %q : %w", domainName, record, parseErr)
+			perr = fmt.Errorf("unable to parse TXT for %q -> %q : %w", lookupDomain, record, parseErr)
 			continue
 		}
 		return cn, nil
@@ -182,5 +184,5 @@ func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, domain
 	}
 
 	// No records were found, return an error.
-	return instance.ConnName{}, fmt.Errorf("no valid TXT records found for %q", domainName)
+	return instance.ConnName{}, fmt.Errorf("no valid TXT records found for %q", lookupDomain)
 }
