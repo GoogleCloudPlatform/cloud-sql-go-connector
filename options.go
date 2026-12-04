@@ -47,6 +47,8 @@ type dialerConfig struct {
 	// clientOpts are options to configure any Google Cloud API client. They
 	// should not include any CloudSQL-specific configuration.
 	clientOpts []apiopt.ClientOption
+	// sqlDataClientOpts are additional options for the SQL Data API client.
+	sqlDataClientOpts []apiopt.ClientOption
 	// credentialsJSON holds the raw credentials provided via
 	// WithCredentialsJSON or WithCredentialsFile, so that additional
 	// credentials with different scopes can be derived from them.
@@ -63,6 +65,7 @@ type dialerConfig struct {
 	authCredentials       *auth.Credentials
 	iamLoginTokenProvider auth.TokenProvider
 	apiTokenProvider      auth.TokenProvider
+	apiCredentials        *auth.Credentials
 	useragents            []string
 	// applicationName is the application_name metric label. It is
 	// user-declared via WithApplicationName and left empty otherwise; it is
@@ -335,6 +338,7 @@ func WithCredentials(c *auth.Credentials) Option {
 		d.setTokenSource = true
 		d.setCredentials = true
 		d.apiTokenProvider = c.TokenProvider
+		d.apiCredentials = c
 		d.sqladminOpts = append(d.sqladminOpts, apiopt.WithAuthCredentials(c))
 	}
 }
@@ -371,6 +375,7 @@ func WithIAMAuthNCredentials(apiCreds, iamCreds *auth.Credentials) Option {
 		d.setCredentials = true
 		d.iamLoginTokenProvider = iamCreds
 		d.apiTokenProvider = apiCreds.TokenProvider
+		d.apiCredentials = apiCreds
 		d.sqladminOpts = append(d.sqladminOpts, apiopt.WithAuthCredentials(apiCreds))
 	}
 }
@@ -409,8 +414,9 @@ func WithAdminAPIEndpoint(url string) Option {
 	}
 }
 
-// WithUniverseDomain configures the underlying SQL Admin API client to use
-// the provided universe domain. Enables Trusted Partner Cloud (TPC).
+// WithUniverseDomain configures the underlying SQL Admin API and SQL Data API
+// clients to use the provided universe domain. Enables Trusted Partner Cloud
+// (TPC).
 func WithUniverseDomain(ud string) Option {
 	return func(d *dialerConfig) {
 		d.sqladminOpts = append(d.sqladminOpts, apiopt.WithUniverseDomain(ud))
@@ -603,6 +609,9 @@ func WithLazyRefresh() Option {
 
 // WithSQLDataEndpoint allows callers to override the default endpoint for the
 // SQL Data API. Typically, this is for development only and should be ignored
+// otherwise. The default endpoint is sqladmin.UNIVERSE_DOMAIN:443, where
+// UNIVERSE_DOMAIN is set with WithUniverseDomain or the
+// GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable, and is googleapis.com
 // otherwise.
 func WithSQLDataEndpoint(endpoint string) Option {
 	return func(d *dialerConfig) {
@@ -615,6 +624,15 @@ func WithSQLDataEndpoint(endpoint string) Option {
 func WithSQLDataDialer(dialer sqldataclient.Dialer) Option {
 	return func(d *dialerConfig) {
 		d.sqlDataDialer = dialer
+	}
+}
+
+// withSQLDataClientOptions appends options for the SQL Data API client. It is
+// unexported and intended for tests, e.g. to point the client at a local gRPC
+// server.
+func withSQLDataClientOptions(opts ...apiopt.ClientOption) Option {
+	return func(d *dialerConfig) {
+		d.sqlDataClientOpts = append(d.sqlDataClientOpts, opts...)
 	}
 }
 

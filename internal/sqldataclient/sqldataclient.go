@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/auth"
-	"cloud.google.com/go/auth/oauth2adapt"
 	"cloud.google.com/go/cloudsqlconn/debug"
 	"cloud.google.com/go/cloudsqlconn/instance"
 	sqlgapic "cloud.google.com/go/sql/apiv1beta4"
@@ -41,31 +40,40 @@ type Dialer interface {
 }
 
 // NewGrpcDialer returns a new GrpcDialer configured to use the given endpoint.
-func NewGrpcDialer(endpoint string, tokenProvider auth.TokenProvider, quotaProject string, logger debug.ContextLogger, useInsecure bool, timeout time.Duration, userAgent string) *GrpcDialer {
+//
+// The client uses universeDomain, when set, as its universe domain, and sends
+// no request with creds from another universe. (The auth library does not
+// check tokens from the Compute Engine metadata server.) clientOpts are
+// applied after all other client options.
+func NewGrpcDialer(endpoint string, creds *auth.Credentials, universeDomain, quotaProject string, logger debug.ContextLogger, useInsecure bool, timeout time.Duration, userAgent string, clientOpts ...option.ClientOption) *GrpcDialer {
 	return &GrpcDialer{
-		endpoint:      endpoint,
-		tokenProvider: tokenProvider,
-		logger:        logger,
-		useInsecure:   useInsecure,
-		timeout:       timeout,
-		quotaProject:  quotaProject,
-		userAgent:     userAgent,
+		endpoint:       endpoint,
+		creds:          creds,
+		universeDomain: universeDomain,
+		logger:         logger,
+		useInsecure:    useInsecure,
+		timeout:        timeout,
+		quotaProject:   quotaProject,
+		userAgent:      userAgent,
+		clientOpts:     clientOpts,
 	}
 }
 
 // GrpcDialer is a Dialer that connects to the SqlDataService via gRPC.
 type GrpcDialer struct {
-	endpoint      string
-	tokenProvider auth.TokenProvider
-	logger        debug.ContextLogger
-	useInsecure   bool
-	timeout       time.Duration
+	endpoint       string
+	creds          *auth.Credentials
+	universeDomain string
+	logger         debug.ContextLogger
+	useInsecure    bool
+	timeout        time.Duration
 
 	// sqlDataClientMu synchronizes access to the data conn and the client.
 	sqlDataClientMu sync.RWMutex
 	sqlDataClient   *sqlgapic.SqlDataClient
 	quotaProject    string
 	userAgent       string
+	clientOpts      []option.ClientOption
 }
 
 // Close closes the underlying gRPC client connection.
@@ -115,14 +123,18 @@ func (d *GrpcDialer) initSQLDataClient(ctx context.Context) (*sqlgapic.SqlDataCl
 	if d.quotaProject != "" {
 		clientOpts = append(clientOpts, option.WithQuotaProject(d.quotaProject))
 	}
+	if d.universeDomain != "" {
+		clientOpts = append(clientOpts, option.WithUniverseDomain(d.universeDomain))
+	}
 	if d.useInsecure {
 		clientOpts = append(clientOpts,
 			option.WithoutAuthentication(),
 			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
 		)
-	} else if d.tokenProvider != nil {
-		ts := oauth2adapt.TokenSourceFromTokenProvider(d.tokenProvider)
-		clientOpts = append(clientOpts, option.WithTokenSource(ts))
+	} else if d.creds != nil {
+		// Pass the credentials rather than a token source, which has no
+		// universe domain to check against the client's.
+		clientOpts = append(clientOpts, option.WithAuthCredentials(d.creds))
 	}
 
 	if d.endpoint != "" {
@@ -132,6 +144,7 @@ func (d *GrpcDialer) initSQLDataClient(ctx context.Context) (*sqlgapic.SqlDataCl
 		}
 		clientOpts = append(clientOpts, option.WithEndpoint(endpoint))
 	}
+	clientOpts = append(clientOpts, d.clientOpts...)
 
 	c, err := sqlgapic.NewSqlDataClient(ctx, clientOpts...)
 	if err != nil {
