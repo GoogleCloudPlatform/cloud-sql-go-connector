@@ -63,6 +63,7 @@ type dialerConfig struct {
 	authCredentials       *auth.Credentials
 	iamLoginTokenProvider auth.TokenProvider
 	apiTokenProvider      auth.TokenProvider
+	apiCredentials        *auth.Credentials
 	useragents            []string
 	// applicationName is the application_name metric label. It is
 	// user-declared via WithApplicationName and left empty otherwise; it is
@@ -328,13 +329,20 @@ func WithIAMAuthNTokenSources(apiTS, iamLoginTS oauth2.TokenSource) Option {
 // configure EarlyTokenRefresh of at least 4m30s (exceeding the 4m certificate
 // refresh buffer).
 //
+// Passing a nil *auth.Credentials causes NewDialer to return a ConfigError.
+//
 // You may only use one of the following options:
 // WithIAMAuthNCredentials, WithIAMAuthNTokenSources, WithCredentials, WithTokenSource
 func WithCredentials(c *auth.Credentials) Option {
 	return func(d *dialerConfig) {
+		if c == nil {
+			d.err = errtype.NewConfigError("WithCredentials requires non-nil credentials", "n/a")
+			return
+		}
 		d.setTokenSource = true
 		d.setCredentials = true
 		d.apiTokenProvider = c.TokenProvider
+		d.apiCredentials = c
 		d.sqladminOpts = append(d.sqladminOpts, apiopt.WithAuthCredentials(c))
 	}
 }
@@ -363,14 +371,23 @@ func WithCredentials(c *auth.Credentials) Option {
 // Prefer this option over WithTokenSource or WithCredentials when using IAM AuthN which does not
 // distinguish between the two token sources.
 //
+// Passing nil for apiCreds or iamCreds causes NewDialer to return a
+// ConfigError. NewDialer also verifies that iamCreds belongs to the configured
+// universe domain before returning, returning a ConfigError on mismatch.
+//
 // You may only use one of the following options:
 // WithIAMAuthNCredentials, WithIAMAuthNTokenSources, WithCredentials, WithTokenSource
 func WithIAMAuthNCredentials(apiCreds, iamCreds *auth.Credentials) Option {
 	return func(d *dialerConfig) {
+		if apiCreds == nil || iamCreds == nil {
+			d.err = errtype.NewConfigError("WithIAMAuthNCredentials requires non-nil credentials", "n/a")
+			return
+		}
 		d.setIAMAuthNTokenSource = true
 		d.setCredentials = true
 		d.iamLoginTokenProvider = iamCreds
 		d.apiTokenProvider = apiCreds.TokenProvider
+		d.apiCredentials = apiCreds
 		d.sqladminOpts = append(d.sqladminOpts, apiopt.WithAuthCredentials(apiCreds))
 	}
 }
