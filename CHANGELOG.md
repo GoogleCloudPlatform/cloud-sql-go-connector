@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.27.3](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.2...v1.27.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* **deps:** bump github.com/jackc/pgx/v5 to pick up simple protocol lexer fixes ([#1273](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1273)) ([53f7213](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/53f72135383e63b02f08ecffa187bff290d30231))
+* update dependencies to latest ([#1271](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1271)) ([04ff911](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/04ff91110532694b6f82673339c33cc014f51820))
+* update dependencies to latest ([#1278](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1278)) ([12fe203](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/12fe2035e58d52d3fbb9419ec86d03270110949f))
+
 ## [1.27.2](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.1...v1.27.2) (2026-12-02)
 
 
