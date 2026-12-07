@@ -25,13 +25,19 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/cloudsqlconn/errtype"
 	"cloud.google.com/go/cloudsqlconn/instance"
 	"cloud.google.com/go/cloudsqlconn/internal/mock"
 	"cloud.google.com/go/cloudsqlconn/internal/sqldataclient"
 	sqlpb "cloud.google.com/go/sql/apiv1beta4/sqlpb"
+	"golang.org/x/oauth2"
+	"google.golang.org/api/option"
+	sqladmin "google.golang.org/api/sqladmin/v1beta4"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -186,7 +192,7 @@ func TestDialerWithSqlData_AutoIAMAuthN(t *testing.T) {
 			ctx := context.Background()
 			d, err := NewDialer(ctx,
 				WithTokenSource(mock.EmptyTokenSource{}),
-				WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", nullLogger{}, true, 45*time.Minute, "")),
+				WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
 			)
 			if err != nil {
 				t.Fatalf("NewDialer failed: %v", err)
@@ -539,7 +545,7 @@ func TestDialerWithSqlData_HeadersAndSequence(t *testing.T) {
 		WithQuotaProject("quotaProj"),
 		WithTokenSource(mock.EmptyTokenSource{}),
 		WithDefaultDialOptions(WithSQLData()),
-		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "quotaProj", nullLogger{}, true, 45*time.Minute, "userAgent")))
+		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "quotaProj", nullLogger{}, true, 45*time.Minute, "userAgent")))
 
 	if err != nil {
 		t.Fatalf("NewDialer failed: %v", err)
@@ -701,7 +707,7 @@ func newTestDialer(ctx context.Context, addr string, dialTimeout time.Duration) 
 	opts := []Option{
 		WithTokenSource(mock.EmptyTokenSource{}),
 		WithDefaultDialOptions(WithSQLData()),
-		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", nullLogger{}, true, dialTimeout, "")),
+		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, dialTimeout, "")),
 	}
 
 	return NewDialer(ctx, opts...)
@@ -727,7 +733,7 @@ func TestDialerWithSqlData_ResourceExhaustedCooldown(t *testing.T) {
 	d, err := NewDialer(ctx,
 		WithTokenSource(mock.EmptyTokenSource{}),
 		WithDefaultDialOptions(WithSQLData()),
-		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", nullLogger{}, true, 45*time.Minute, "")),
+		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
 		WithResourceExhaustedCooldownPeriod(cooldown),
 	)
 	if err != nil {
@@ -822,7 +828,7 @@ func TestDialerWithSqlData_ResourceExhaustedCooldown_StreamError(t *testing.T) {
 	d, err := NewDialer(ctx,
 		WithTokenSource(mock.EmptyTokenSource{}),
 		WithDefaultDialOptions(WithSQLData()),
-		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", nullLogger{}, true, 45*time.Minute, "")),
+		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
 		WithResourceExhaustedCooldownPeriod(cooldown),
 	)
 	if err != nil {
@@ -949,7 +955,7 @@ func TestDialerWithSqlData_ResourceExhaustedBackoff(t *testing.T) {
 	d, err := NewDialer(ctx,
 		WithTokenSource(mock.EmptyTokenSource{}),
 		WithDefaultDialOptions(WithSQLData()),
-		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", nullLogger{}, true, 45*time.Minute, "")),
+		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
 		WithResourceExhaustedCooldownPeriod(cooldown),
 	)
 	if err != nil {
@@ -1101,7 +1107,7 @@ func TestDialerWithConnectTunnel_NoFallbackOnPreconditionFailed(t *testing.T) {
 	ctx := context.Background()
 	d, err := NewDialer(ctx,
 		WithTokenSource(mock.EmptyTokenSource{}),
-		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", nullLogger{}, true, 45*time.Minute, "")),
+		WithSQLDataDialer(sqldataclient.NewGrpcDialer(addr, nil, "", "", nullLogger{}, true, 45*time.Minute, "")),
 	)
 	if err != nil {
 		t.Fatalf("NewDialer failed: %v", err)
@@ -1147,5 +1153,187 @@ func TestDialerWithSqlDataAndConnectTunnel_Error(t *testing.T) {
 	}
 	if _, err := d.Dial(ctx, "proj:reg:inst", WithConnectTunnel(), WithSQLData()); !errors.As(err, &cfgErr) {
 		t.Fatalf("expected ConfigError when passing WithConnectTunnel and WithSQLData in Dial, got: %v", err)
+	}
+}
+
+// metadataTokenProvider returns tokens marked the way the auth library marks
+// tokens from the Compute Engine metadata server, as on GCE and GKE. The auth
+// library does not check the universe domain of such tokens.
+type metadataTokenProvider struct{}
+
+func (metadataTokenProvider) Token(context.Context) (*auth.Token, error) {
+	return &auth.Token{
+		Value:    "metadata-token",
+		Metadata: map[string]interface{}{"auth.google.tokenSource": "compute-metadata"},
+	}, nil
+}
+
+// TestDialerWithSqlData_UniverseDomain checks that the SQL Data API client
+// stays in the configured universe: it dials sqladmin.UNIVERSE_DOMAIN:443
+// unless WithSQLDataEndpoint is set, and it opens no stream when the
+// credentials belong to another universe.
+func TestDialerWithSqlData_UniverseDomain(t *testing.T) {
+	const ud = "tpc.example"
+	saJSON := serviceAccountJSONWithRealKey(t, ud)
+	saCreds, err := credentials.DetectDefault(&credentials.DetectOptions{
+		Scopes:          []string{sqladmin.SqlserviceAdminScope},
+		CredentialsJSON: saJSON,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Credentials without a universe domain belong to googleapis.com.
+	defaultUniverseCreds := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: sentinelTokenProvider{},
+	})
+	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "sentinel"})
+
+	tcs := []struct {
+		desc  string
+		envUD string
+		opts  []Option
+		// wantAddr is the address the SQL Data API client dials.
+		wantAddr string
+		// wantRejected is true when the credentials must not be sent.
+		wantRejected bool
+	}{
+		{
+			desc:     "default universe",
+			opts:     []Option{WithTokenSource(ts)},
+			wantAddr: "sqladmin.googleapis.com:443",
+		},
+		{
+			desc:     "WithUniverseDomain and service account key",
+			opts:     []Option{WithUniverseDomain(ud), WithCredentialsJSON(saJSON)},
+			wantAddr: "sqladmin.tpc.example:443",
+		},
+		{
+			desc:     "env var and service account key",
+			envUD:    ud,
+			opts:     []Option{WithCredentialsJSON(saJSON)},
+			wantAddr: "sqladmin.tpc.example:443",
+		},
+		{
+			desc:     "WithUniverseDomain and WithCredentials",
+			opts:     []Option{WithUniverseDomain(ud), WithCredentials(saCreds)},
+			wantAddr: "sqladmin.tpc.example:443",
+		},
+		{
+			desc:     "WithUniverseDomain and WithTokenSource",
+			opts:     []Option{WithUniverseDomain(ud), WithTokenSource(ts)},
+			wantAddr: "sqladmin.tpc.example:443",
+		},
+		{
+			desc:  "env var and metadata server token",
+			envUD: ud,
+			opts: []Option{WithCredentials(auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: metadataTokenProvider{},
+			}))},
+			wantAddr: "sqladmin.tpc.example:443",
+		},
+		{
+			desc:     "WithSQLDataEndpoint overrides the universe domain",
+			opts:     []Option{WithUniverseDomain(ud), WithCredentialsJSON(saJSON), WithSQLDataEndpoint("sqldata.example:1234")},
+			wantAddr: "sqldata.example:1234",
+		},
+		{
+			desc:         "WithUniverseDomain and default universe credentials",
+			opts:         []Option{WithUniverseDomain(ud), WithCredentials(defaultUniverseCreds)},
+			wantAddr:     "sqladmin.tpc.example:443",
+			wantRejected: true,
+		},
+		{
+			desc:         "service account key from another universe",
+			opts:         []Option{WithCredentialsJSON(saJSON)},
+			wantAddr:     "sqladmin.googleapis.com:443",
+			wantRejected: true,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Setenv(universeDomainEnvVar, tc.envUD)
+
+			var (
+				mu     sync.Mutex
+				dialed []string
+				// auths holds the authorization header of each stream.
+				auths []string
+			)
+			received := make(chan struct{}, 1)
+			addr, cleanup := startMockServer(t, func(stream sqlpb.SqlDataService_StreamSqlDataServer) error {
+				md, _ := metadata.FromIncomingContext(stream.Context())
+				mu.Lock()
+				auths = append(auths, strings.Join(md.Get("authorization"), ","))
+				mu.Unlock()
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+				return nil
+			})
+			defer cleanup()
+			// Send every connection to the local server, whatever the
+			// address the client dials.
+			dialLocal := func(ctx context.Context, target string) (net.Conn, error) {
+				mu.Lock()
+				dialed = append(dialed, target)
+				mu.Unlock()
+				return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			}
+			opts := append([]Option{withSQLDataClientOptions(
+				option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+				option.WithGRPCDialOption(grpc.WithContextDialer(dialLocal)),
+			)}, tc.opts...)
+
+			ctx := context.Background()
+			d, err := NewDialer(ctx, opts...)
+			if err != nil {
+				t.Fatalf("NewDialer failed: %v", err)
+			}
+			defer d.Close()
+
+			conn, err := d.Dial(ctx, "proj:reg:inst", WithConnectTunnel())
+			if tc.wantRejected {
+				if err == nil {
+					conn.Close()
+					t.Fatal("Dial succeeded, want a universe domain mismatch error")
+				}
+				if !strings.Contains(err.Error(), "does not match the universe domain") {
+					t.Fatalf("Dial error = %v, want a universe domain mismatch error", err)
+				}
+				// Stop the client and the server so that anything sent
+				// has been received.
+				d.Close()
+				cleanup()
+			} else {
+				if err != nil {
+					t.Fatalf("Dial failed: %v", err)
+				}
+				defer conn.Close()
+				select {
+				case <-received:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the server did not receive a stream")
+				}
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(dialed) == 0 {
+				t.Fatal("the client did not dial the SQL Data API")
+			}
+			for _, a := range dialed {
+				if a != tc.wantAddr {
+					t.Errorf("dialed %q, want %q", a, tc.wantAddr)
+				}
+			}
+			if tc.wantRejected {
+				if len(auths) != 0 {
+					t.Errorf("the server received %d stream(s), want none", len(auths))
+				}
+			} else if len(auths) != 1 || !strings.HasPrefix(auths[0], "Bearer ") || auths[0] == "Bearer " {
+				t.Errorf("authorization headers = %q, want one bearer token", auths)
+			}
+		})
 	}
 }

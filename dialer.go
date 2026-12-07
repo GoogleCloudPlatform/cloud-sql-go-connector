@@ -297,7 +297,6 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 		useragents:                      []string{userAgent},
 		failoverPeriod:                  cloudsql.FailoverPeriod,
 		dnsResolver:                     net.DefaultResolver,
-		sqlDataEndpoint:                 "sqladmin.googleapis.com:443",
 		sqlDataStreamTimeout:            2 * time.Hour,
 		resourceExhaustedCooldownPeriod: 5 * time.Second,
 		applicationName:                 "", // user-declared only; see WithApplicationName
@@ -453,11 +452,16 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 		}
 	}
 
+	// Unless set with WithSQLDataEndpoint, the SQL Data API endpoint is in the
+	// same universe as the Admin API.
+	if cfg.sqlDataEndpoint == "" {
+		cfg.sqlDataEndpoint = "sqladmin." + cfg.getClientUniverseDomain() + ":443"
+	}
 	var sqlDataDialer sqldataclient.Dialer
 	if cfg.sqlDataDialer != nil {
 		sqlDataDialer = cfg.sqlDataDialer
 	} else {
-		sqlDataDialer = sqldataclient.NewGrpcDialer(cfg.sqlDataEndpoint, tp, cfg.quotaProject, cfg.logger, false, cfg.sqlDataStreamTimeout, strings.Join(cfg.useragents, " "))
+		sqlDataDialer = sqldataclient.NewGrpcDialer(cfg.sqlDataEndpoint, sqlDataCredentials(cfg), cfg.getClientUniverseDomain(), cfg.quotaProject, cfg.logger, false, cfg.sqlDataStreamTimeout, strings.Join(cfg.useragents, " "), cfg.sqlDataClientOpts...)
 	}
 
 	// Environment detection for the metric resource labels. All of it is
@@ -583,6 +587,32 @@ func metricCredentials(cfg *dialerConfig, apiTP auth.TokenProvider) (*auth.Crede
 			return ud, nil
 		}),
 	}), nil
+}
+
+// sqlDataCredentials returns the credentials for the SQL Data API client,
+// which rejects credentials from another universe (see
+// sqldataclient.NewGrpcDialer).
+//
+// Credentials that carry a universe domain are used as-is: those passed to
+// WithCredentials or WithIAMAuthNCredentials, and those the Dialer detected
+// itself (Application Default Credentials, WithCredentialsFile, or
+// WithCredentialsJSON). A token source passed to WithTokenSource or
+// WithIAMAuthNTokenSources carries no universe domain, so it is assumed to
+// belong to the Dialer's universe, as it is for the Admin API.
+func sqlDataCredentials(cfg *dialerConfig) *auth.Credentials {
+	if cfg.apiCredentials != nil {
+		return cfg.apiCredentials
+	}
+	if cfg.apiTokenProvider == nil {
+		return cfg.authCredentials
+	}
+	ud := cfg.getClientUniverseDomain()
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: cfg.apiTokenProvider,
+		UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+			return ud, nil
+		}),
+	})
 }
 
 // authProxyMetricsFlag is the Cloud SQL Auth Proxy flag that controls
