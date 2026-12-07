@@ -353,6 +353,25 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 		cfg.iamLoginTokenProvider = scoped.TokenProvider
 	}
 
+	// Validate caller-supplied IAM AuthN credentials against the configured
+	// universe domain eagerly, before any login token is minted or embedded in
+	// a GenerateEphemeralCert request.
+	if iamCreds, ok := cfg.iamLoginTokenProvider.(*auth.Credentials); ok && iamCreds != nil {
+		iamUD, err := iamCreds.UniverseDomain(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine IAM AuthN credentials universe domain: %w", err)
+		}
+		if clientUD := cfg.getClientUniverseDomain(); iamUD != clientUD {
+			return nil, errtype.NewConfigError(
+				fmt.Sprintf(
+					"the configured universe domain (%q) does not match the universe domain found in the IAM AuthN credentials (%q). If you haven't configured the universe domain explicitly, %q is the default",
+					clientUD, iamUD, defaultUniverseDomain,
+				),
+				"n/a",
+			)
+		}
+	}
+
 	// For all credential paths, use auth library's built-in
 	// httptransport.NewClient
 	if cfg.authCredentials != nil {
@@ -550,14 +569,14 @@ func newMetricClient(ctx context.Context, cfg *dialerConfig, apiTP auth.TokenPro
 // tokens are accepted by the Cloud Monitoring API. This yields the same
 // identity as the Dialer's API calls, with the scope the export needs.
 //
-// When the caller supplied a token source or credentials directly, that
-// token provider is used as-is because its scopes cannot be changed.
+// When the caller supplied *auth.Credentials directly (WithCredentials or
+// WithIAMAuthNCredentials), those credentials are returned as-is because their
+// scopes cannot be changed and their own universe domain must be preserved so
+// the Monitoring client can validate it against the Dialer's.
 //
-// In both cases the credentials carry the Dialer's configured universe
-// domain: the Monitoring client validates that the credentials' universe
-// matches the client's, and credentials without one default to
-// googleapis.com, which would fail that check for every export in a
-// non-default universe.
+// When the caller supplied a bare oauth2.TokenSource (WithTokenSource or
+// WithIAMAuthNTokenSources), it carries no universe domain of its own, so its
+// token provider is wrapped with the Dialer's configured universe domain.
 func metricCredentials(cfg *dialerConfig, apiTP auth.TokenProvider) (*auth.Credentials, error) {
 	if !cfg.setCredentials || cfg.credentialsJSON != nil || cfg.setCredentialsJSON {
 		c, err := credentials.DetectDefault(&credentials.DetectOptions{
@@ -576,6 +595,9 @@ func metricCredentials(cfg *dialerConfig, apiTP auth.TokenProvider) (*auth.Crede
 			return nil, fmt.Errorf("failed to create credentials for built-in metrics: %w", err)
 		}
 		return c, nil
+	}
+	if cfg.apiCredentials != nil {
+		return cfg.apiCredentials, nil
 	}
 	if apiTP == nil {
 		return nil, nil
