@@ -365,6 +365,13 @@ func (c ConnectionInfo) authorizedDNSNames() []string {
 
 // TLSConfig constructs a ClientProtocolTLS configuration for the given connection info.
 func (c ConnectionInfo) TLSConfig() *tls.Config {
+	return c.TLSConfigWithFallbackWarning(nil)
+}
+
+// TLSConfigWithFallbackWarning constructs a ClientProtocolTLS configuration
+// for the given connection info, invoking onCNFallback (if non-nil) whenever a
+// DNS-configured connection falls back to Subject.CN verification.
+func (c ConnectionInfo) TLSConfigWithFallbackWarning(onCNFallback func(domainName, instanceName string)) *tls.Config {
 	pool := x509.NewCertPool()
 	for _, caCert := range c.ServerCACert {
 		pool.AddCert(caCert)
@@ -401,7 +408,7 @@ func (c ConnectionInfo) TLSConfig() *tls.Config {
 		// connector to gracefully and securely handle deviations from standard TLS
 		// hostname validation in some existing Cloud SQL certificates.
 		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: verifyPeerCertificateFunc(serverName, c.ConnectionName, pool, allowedDNSNames, isCAS, c.DBVersion),
+		VerifyPeerCertificate: verifyPeerCertificateFunc(serverName, c.ConnectionName, pool, allowedDNSNames, isCAS, c.DBVersion, onCNFallback),
 	}
 }
 

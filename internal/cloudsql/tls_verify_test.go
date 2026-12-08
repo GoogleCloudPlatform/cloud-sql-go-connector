@@ -135,7 +135,7 @@ func TestVerifyCertificate(t *testing.T) {
 					roots.AddCert(serverChain[i])
 				}
 
-				verifyFunc := verifyPeerCertificateFunc(tc.serverName, icn, roots, nil, useCAS == "cas", "")
+				verifyFunc := verifyPeerCertificateFunc(tc.serverName, icn, roots, nil, useCAS == "cas", "", nil)
 				err := verifyFunc(serverChainRaw, nil)
 
 				if err != nil && tc.valid {
@@ -409,7 +409,7 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 				roots.AddCert(serverChain[i])
 			}
 
-			verifyFunc := verifyPeerCertificateFunc(tc.domainName, icn, roots, tc.allowedDNSNames, tc.isCAS, tc.dbVersion)
+			verifyFunc := verifyPeerCertificateFunc(tc.domainName, icn, roots, tc.allowedDNSNames, tc.isCAS, tc.dbVersion, nil)
 			err = verifyFunc(serverChainRaw, nil)
 
 			if err != nil && tc.valid {
@@ -417,6 +417,192 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 			}
 			if err == nil && !tc.valid {
 				t.Fatal("want error, got no error")
+			}
+		})
+	}
+}
+
+func TestVerifyCertificateCNFallbackWarning(t *testing.T) {
+	tcs := []struct {
+		desc            string
+		icn             string
+		domainName      string
+		serverName      string
+		allowedDNSNames []string
+		isCAS           bool
+		dbVersion       string
+		cn              string
+		san             string
+		wantValid       bool
+		wantWarn        bool
+	}{
+		{
+			desc:            "unauthorized custom TXT on legacy internal CA warns on CN fallback",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "custom.example.com",
+			serverName:      "custom.example.com",
+			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			isCAS:           false,
+			cn:              "myProject:myInstance",
+			san:             "",
+			wantValid:       true,
+			wantWarn:        true,
+		},
+		{
+			desc:            "authorized DNS domain missing from cert SAN warns on CN fallback",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "inst.us-central1.sql-psa.goog",
+			serverName:      "inst.us-central1.sql-psa.goog",
+			allowedDNSNames: []string{"inst.us-central1.sql-psa.goog"},
+			isCAS:           false,
+			cn:              "myProject:myInstance",
+			san:             "",
+			wantValid:       true,
+			wantWarn:        true,
+		},
+		{
+			desc:            "authorized DNS domain matching cert SAN does not warn",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "custom.example.com",
+			serverName:      "custom.example.com",
+			allowedDNSNames: []string{"custom.example.com"},
+			isCAS:           true,
+			cn:              "myProject:myInstance",
+			san:             "custom.example.com",
+			wantValid:       true,
+			wantWarn:        false,
+		},
+		{
+			desc:            "plain instance connection name falling back to CN does not warn",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "",
+			serverName:      "inst.us-central1.sql.goog",
+			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			isCAS:           false,
+			cn:              "myProject:myInstance",
+			san:             "",
+			wantValid:       true,
+			wantWarn:        false,
+		},
+		{
+			desc:            "unauthorized custom domain on CAS instance fails without warning",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "custom.example.com",
+			serverName:      "custom.example.com",
+			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			isCAS:           true,
+			cn:              "myProject:myInstance",
+			san:             "custom.example.com",
+			wantValid:       false,
+			wantWarn:        false,
+		},
+		{
+			desc:            "unauthorized google-managed domain on legacy internal CA fails without warning",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "write.victim.global.sql-psc.goog",
+			serverName:      "write.victim.global.sql-psc.goog",
+			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			isCAS:           false,
+			cn:              "myProject:myInstance",
+			san:             "",
+			wantValid:       false,
+			wantWarn:        false,
+		},
+		{
+			desc:            "temporary SQL Server global primary missing SAN fails without warning",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "primary.grp.proj.global.sql-psa.goog",
+			serverName:      "primary.grp.proj.global.sql-psa.goog",
+			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			isCAS:           false,
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			cn:              "myProject:myInstance",
+			san:             "",
+			wantValid:       false,
+			wantWarn:        false,
+		},
+		{
+			desc:            "unauthorized custom domain with mismatched CN fails without warning",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "custom.example.com",
+			serverName:      "custom.example.com",
+			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			isCAS:           false,
+			cn:              "otherProject:otherInstance",
+			san:             "",
+			wantValid:       false,
+			wantWarn:        false,
+		},
+	}
+
+	tlsCerts := mock.NewTLSCertificates("myProject", "myInstance", nil, time.Now().Add(time.Hour))
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			var sans []string
+			if tc.san != "" {
+				sans = []string{tc.san}
+			}
+			var serverChain []*x509.Certificate
+			if tc.isCAS {
+				serverChain = tlsCerts.CreateCASServerChain(tc.cn, sans)
+			} else {
+				serverChain = tlsCerts.CreateServerChain(tc.cn, sans)
+			}
+
+			var icn instance.ConnName
+			var err error
+			if tc.domainName != "" {
+				icn, err = instance.ParseConnNameWithDomainName(tc.icn, tc.domainName)
+			} else {
+				icn, err = instance.ParseConnName(tc.icn)
+			}
+			if err != nil {
+				t.Fatalf("parse conn name failed: %v", err)
+			}
+
+			serverChainRaw := make([][]byte, len(serverChain))
+			for i, cert := range serverChain {
+				serverChainRaw[i] = cert.Raw
+			}
+
+			roots := x509.NewCertPool()
+			for i := 1; i < len(serverChain); i++ {
+				roots.AddCert(serverChain[i])
+			}
+
+			var warnedDomain, warnedInst string
+			var warnCount int
+			verifyFunc := verifyPeerCertificateFunc(
+				tc.serverName,
+				icn,
+				roots,
+				tc.allowedDNSNames,
+				tc.isCAS,
+				tc.dbVersion,
+				func(domainName, instanceName string) {
+					warnCount++
+					warnedDomain = domainName
+					warnedInst = instanceName
+				},
+			)
+			err = verifyFunc(serverChainRaw, nil)
+
+			if tc.wantValid && err != nil {
+				t.Fatalf("want no error, got %v", err)
+			}
+			if !tc.wantValid && err == nil {
+				t.Fatal("want error, got no error")
+			}
+			if tc.wantWarn {
+				if warnCount != 1 {
+					t.Fatalf("warn count = %d, want 1", warnCount)
+				}
+				if warnedDomain != tc.domainName || warnedInst != tc.icn {
+					t.Errorf("warned (%q, %q), want (%q, %q)", warnedDomain, warnedInst, tc.domainName, tc.icn)
+				}
+			} else if warnCount != 0 {
+				t.Fatalf("warn count = %d, want 0", warnCount)
 			}
 		})
 	}

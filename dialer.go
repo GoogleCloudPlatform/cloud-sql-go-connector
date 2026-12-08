@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	mathrand "math/rand"
 	"net"
@@ -260,6 +261,10 @@ type Dialer struct {
 
 	// applicationName is the name of the application using the dialer.
 	applicationName string
+
+	// cnFallbackWarned deduplicates Subject.CN fallback warnings per
+	// (normalized domainName, instance connection name) for this Dialer.
+	cnFallbackWarned sync.Map
 
 	// computePlatform is the compute_platform metric label. It is either
 	// detected from the environment or set explicitly via WithComputePlatform.
@@ -1306,7 +1311,10 @@ func (d *Dialer) connect(ctx context.Context, cn instance.ConnName, ci cloudsql.
 		}
 	}
 
-	tlsConn := tls.Client(conn, ci.TLSConfig())
+	tlsCfg := ci.TLSConfigWithFallbackWarning(func(domainName, instanceName string) {
+		d.warnCNFallback(ctx, domainName, instanceName)
+	})
+	tlsConn := tls.Client(conn, tlsCfg)
 	err = tlsConn.HandshakeContext(ctx)
 	if err != nil {
 		_ = tlsConn.Close() // best effort close attempt
@@ -1314,6 +1322,19 @@ func (d *Dialer) connect(ctx context.Context, cn instance.ConnName, ci cloudsql.
 	}
 
 	return tlsConn, resolvedIPType, nil
+}
+
+// warnCNFallback logs a warning at most once per (normalized domainName,
+// instance connection name) per Dialer when a DNS-configured connection falls
+// back to Subject.CN verification.
+func (d *Dialer) warnCNFallback(ctx context.Context, domainName, instanceName string) {
+	key := cloudsql.NormalizeDNSName(domainName) + "\x00" + instanceName
+	if _, loaded := d.cnFallbackWarned.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	msg := cloudsql.FormatCNFallbackWarning(domainName, instanceName)
+	slog.WarnContext(ctx, msg)
+	d.logger.Debugf(ctx, "[%v] %s", instanceName, msg)
 }
 
 func isSQLDataUnsupportedError(err error) bool {

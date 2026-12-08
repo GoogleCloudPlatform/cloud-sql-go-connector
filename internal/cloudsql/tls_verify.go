@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -94,7 +95,16 @@ func verifyPeerCertificateFunc(
 	allowedDNSNames []string,
 	isCAS bool,
 	dbVersion string,
+	onCNFallback func(domainName, instanceName string),
 ) func(certs [][]byte, chain [][]*x509.Certificate) error {
+	instanceName := fmt.Sprintf("%s:%s:%s", cn.Project(), cn.Region(), cn.Name())
+	notifyCNFallback := func(domainName string) {
+		if onCNFallback != nil {
+			onCNFallback(domainName, instanceName)
+			return
+		}
+		slog.Warn(FormatCNFallbackWarning(domainName, instanceName))
+	}
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errtype.NewDialError(
@@ -159,6 +169,7 @@ func verifyPeerCertificateFunc(
 						),
 					}
 				}
+				notifyCNFallback(cn.DomainName())
 				return nil
 			}
 			requireStrictSAN = tempSQLServerException
@@ -206,11 +217,33 @@ func verifyPeerCertificateFunc(
 				}
 				return serverNameErr
 			}
+			if cn.HasDomainName() {
+				notifyCNFallback(cn.DomainName())
+			}
 		}
 
 		// All checks passed
 		return nil
 	}
+}
+
+// FormatCNFallbackWarning returns the warning message logged when a
+// DNS-configured connection falls back to Subject.CN verification because the
+// server certificate could not verify the configured hostname.
+func FormatCNFallbackWarning(domainName, instanceName string) string {
+	return fmt.Sprintf(
+		"Insecure DNS configuration for %q on Cloud SQL instance %q: "+
+			"server certificate could not verify the configured hostname and fell back to Subject CN. "+
+			"To secure this connection, configure a custom SAN using CUSTOMER_MANAGED_CAS_CA or "+
+			"connect using an instance connection name or Google-managed DNS name.",
+		domainName, instanceName,
+	)
+}
+
+// NormalizeDNSName removes at most one trailing dot and lowercases name for
+// case-insensitive DNS name comparison.
+func NormalizeDNSName(name string) string {
+	return normalizeDNSName(name)
 }
 
 // normalizeDNSName removes at most one trailing dot and lowercases name for
