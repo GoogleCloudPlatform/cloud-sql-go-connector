@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.27.3](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.2...v1.27.3) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** bump github.com/jackc/pgx/v5 to pick up simple protocol lexer fixes ([#1273](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1273)) ([53f7213](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/53f72135383e63b02f08ecffa187bff290d30231))
+* honor the refresh timeout and the caller's context in the lazy refresh cache ([#1212](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1212)) ([0b6edd2](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/0b6edd203d00d4e25ae4c50a0815587fffd2002e))
+* keep the certificate expiration when the login token has none ([#1205](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1205)) ([1b4a704](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/1b4a7044268fe923ec9f1d2523071fa93bcbc71a))
+* preserve and validate universe domain for supplied credentials ([#1279](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1279)) ([701ef85](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/701ef85c2693e49cea3b2f5eb5a2e14fcae6d72f))
+* refuse to create instance caches once the Dialer is closing ([#1207](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1207)) ([b7979fc](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/b7979fc615b096aa96468d580d42256c6fe16dae))
+* update dependencies to latest ([#1271](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1271)) ([04ff911](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/04ff91110532694b6f82673339c33cc014f51820))
+* update dependencies to latest ([#1278](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1278)) ([12fe203](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/12fe2035e58d52d3fbb9419ec86d03270110949f))
+* update dependencies to latest ([#1280](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1280)) ([a66fb0d](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/a66fb0d9af69a9a9eca7f23bcedd0c7bf4a94ac3))
+* use the configured universe domain for SQL Data connections ([#1274](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1274)) ([4343932](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/43439327685bfe7aeb0bc7b0c7aebbd5ac305f84))
+
 ## [1.27.2](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.1...v1.27.2) (2026-12-02)
 
 
