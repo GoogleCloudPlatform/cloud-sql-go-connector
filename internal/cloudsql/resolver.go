@@ -17,7 +17,6 @@ package cloudsql
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"cloud.google.com/go/cloudsqlconn/errtype"
@@ -85,7 +84,6 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 	}
 
 	current := icn
-	var txtErr error
 	for depth := 0; depth < 10; depth++ {
 		// Check if it matches the well-known DNS pattern directly
 		if _, _, region, _, ok := instance.ParseInstanceDNSName(current); ok {
@@ -108,30 +106,34 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 			return instance.ParseConnNameWithDomainName(db.ConnectionName, icn)
 		}
 
-		// Attempt to query a TXT record
-		cn, txtErr = r.queryDNS(ctx, current)
+		// Check CNAME before TXT so a forged TXT record at a CNAME owner name
+		// cannot preempt CNAME -> ResolveConnectSettings resolution. Preserve
+		// any caller-supplied trailing dot so absolute FQDNs stay absolute
+		// (no search domains) while relative names without a trailing dot may
+		// use configured search domains.
+		cnameVal, cnameErr := r.dnsResolver.LookupCNAME(ctx, current)
+		if cnameErr == nil {
+			if !strings.EqualFold(strings.TrimSuffix(cnameVal, "."), strings.TrimSuffix(current, ".")) {
+				if !instance.IsValidDomain(cnameVal) {
+					return instance.ConnName{}, fmt.Errorf("invalid format for CNAME record for %q, lookup of %q", icn, current)
+				}
+				// Preserve any trailing dot returned by LookupCNAME so
+				// subsequent CNAME-hop lookups remain absolute FQDNs.
+				current = cnameVal
+				continue
+			}
+		}
+
+		// No CNAME found; attempt to query a TXT record.
+		cn, txtErr := r.queryDNS(ctx, current, icn)
 		if txtErr == nil {
 			return cn, nil
 		}
 
-		// If TXT lookup fails, check CNAME record
-		cnameVal, cnameErr := r.dnsResolver.LookupCNAME(ctx, current)
 		if cnameErr != nil {
-			// If CNAME lookup also fails, return the TXT error
 			return instance.ConnName{}, fmt.Errorf("no DNS record found for %q, lookup of %q. Lookup TXT error: %v Lookup CNAME error: %v", icn, current, txtErr, cnameErr)
 		}
-
-		// If cname record value == query, then the CNAME record is not found, return error.
-		cnameVal = strings.TrimSuffix(cnameVal, ".")
-		if cnameVal == current {
-			return instance.ConnName{}, fmt.Errorf("no DNS record found for %q, lookup of %q. Lookup TXT error: %v Lookup CNAME record not found", icn, current, txtErr)
-		}
-		// If the cname record value is not a valud domain name, return error.
-		if !instance.IsValidDomain(cnameVal) {
-			return instance.ConnName{}, fmt.Errorf("invalid format for CNAME record for %q, lookup of %q", icn, current)
-		}
-
-		current = cnameVal
+		return instance.ConnName{}, fmt.Errorf("no DNS record found for %q, lookup of %q. Lookup TXT error: %v Lookup CNAME record not found", icn, current, txtErr)
 	}
 
 	return instance.ConnName{}, errtype.NewConfigError(fmt.Sprintf("cname lookup limit exceeded (max 10) for %q", icn), icn)
@@ -142,38 +144,41 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 //
 // This handles several conditions where the DNS records may be missing or
 // invalid:
-//   - The domain name resolves to 0 DNS records - return an error
-//   - Some DNS records to not contain a well-formed instance name - return the
-//     first well-formed instance name. If none found return an error.
-//   - The domain name resolves to 2 or more DNS record - return first valid
-//     record when sorted by priority: lowest value first, then by target:
-//     alphabetically.
-func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, domainName string) (instance.ConnName, error) {
-	// Attempt to query the TXT records.
+//   - The domain name resolves to 0 DNS records - return an error.
+//   - Non-ICN TXT records (such as SPF or domain verification records) are
+//     ignored; if no valid instance connection name is found, return an error.
+//   - The domain name resolves to 2 or more distinct valid instance connection
+//     names - fail closed and return an ambiguity error.
+func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, lookupDomain, configuredDomain string) (instance.ConnName, error) {
+	// Attempt to query the TXT records, preserving any trailing dot on lookupDomain.
 	// This could return a partial error where both err != nil && len(records) > 0.
-	records, err := r.dnsResolver.LookupTXT(ctx, domainName)
+	records, err := r.dnsResolver.LookupTXT(ctx, lookupDomain)
 	// If resolve failed and no records were found, return the error.
 	if err != nil {
-		return instance.ConnName{}, fmt.Errorf("unable to resolve TXT record for %q: %w", domainName, err)
+		return instance.ConnName{}, fmt.Errorf("unable to resolve TXT record for %q: %w", lookupDomain, err)
 	}
 
-	// Process the records returning the first valid TXT record.
-
-	// Sort the TXT record values alphabetically by instance name
-	sort.Slice(records, func(i, j int) bool {
-		return records[i] < records[j]
-	})
-
 	var perr error
-	// Attempt to parse records, returning the first valid record.
+	validByKey := make(map[string]instance.ConnName)
 	for _, record := range records {
-		// Parse the target as a CN
-		cn, parseErr := instance.ParseConnNameWithDomainName(record, domainName)
+		// Parse the target as a CN while preserving the originally configured
+		// domain name so TLS verification always validates the user-configured
+		// domain rather than an untrusted CNAME target.
+		cn, parseErr := instance.ParseConnNameWithDomainName(record, configuredDomain)
 		if parseErr != nil {
-			perr = fmt.Errorf("unable to parse TXT for %q -> %q : %w", domainName, record, parseErr)
+			perr = fmt.Errorf("unable to parse TXT for %q -> %q : %w", lookupDomain, record, parseErr)
 			continue
 		}
-		return cn, nil
+		validByKey[cn.String()] = cn
+	}
+
+	if len(validByKey) == 1 {
+		for _, cn := range validByKey {
+			return cn, nil
+		}
+	}
+	if len(validByKey) > 1 {
+		return instance.ConnName{}, fmt.Errorf("multiple valid Cloud SQL instance connection names found in TXT records for %q", lookupDomain)
 	}
 
 	// If all the records failed to parse, return one of the parse errors
@@ -182,5 +187,5 @@ func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, domain
 	}
 
 	// No records were found, return an error.
-	return instance.ConnName{}, fmt.Errorf("no valid TXT records found for %q", domainName)
+	return instance.ConnName{}, fmt.Errorf("no valid TXT records found for %q", lookupDomain)
 }

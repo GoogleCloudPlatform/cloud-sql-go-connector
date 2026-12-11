@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -812,6 +813,7 @@ func TestDialerRemovesInvalidInstancesFromCache(t *testing.T) {
 				info: cloudsql.NewConnectionInfo(
 					instance.ConnName{},
 					"",
+					nil,
 					"GOOGLE_MANAGED_INTERNAL_CA",
 					"",
 					map[string][]string{
@@ -1601,6 +1603,85 @@ func TestDialerChecksSubjectAlternativeNameAndFails(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(err), "tls: failed to verify certificate") {
 		t.Fatal("want error containing `tls: failed to verify certificate`. Got: ", err)
+	}
+}
+
+func TestDialerChecksCustomSubjectAlternativeNamesAndSucceeds(t *testing.T) {
+	inst := mock.NewFakeCSQLInstance(
+		"my-project", "my-region", "my-instance",
+		mock.WithDNSMapping("abc123.us-central1.sql.goog", "INSTANCE", "PUBLIC"),
+		mock.WithCustomSANs("custom-san.example.com"),
+		mock.WithServerCAMode("CUSTOMER_MANAGED_CAS_CA"),
+	)
+
+	d := setupDialer(t, setupConfig{
+		testInstance: inst,
+		reqs: []*mock.Request{
+			mock.InstanceGetSuccess(inst, 1),
+			mock.CreateEphemeralSuccess(inst, 1),
+		},
+		dialerOptions: []Option{
+			withMockDNSResolver(&mockNetResolver{
+				txtEntries: map[string]string{
+					"custom-san.example.com": "my-project:my-region:my-instance",
+				},
+			}),
+			WithTokenSource(mock.EmptyTokenSource{}),
+			WithDNSResolver(),
+		},
+	})
+
+	testSuccessfulDial(context.Background(), t, d, "custom-san.example.com")
+}
+
+func TestDialerRejectsUnverifiedDomainNameUnderSharedCASCA(t *testing.T) {
+	for _, caMode := range []string{"GOOGLE_MANAGED_CAS_CA", "CUSTOMER_MANAGED_CAS_CA"} {
+		t.Run(caMode, func(t *testing.T) {
+			victim := mock.NewFakeCSQLInstance(
+				"my-project", "my-region", "victim-instance",
+				mock.WithDNSMapping("victim.my-region.sql.goog", "INSTANCE", "PUBLIC"),
+				mock.WithServerCAMode(caMode),
+			)
+			// Attacker instance shares the same CAS CA pool and legitimately
+			// owns attacker.example.com as a SAN on its server certificate.
+			attacker := mock.NewFakeCSQLInstance(
+				"my-project", "my-region", "attacker-instance",
+				mock.WithDNSMapping("attacker.example.com", "INSTANCE", "PUBLIC"),
+				mock.WithServerCAMode(caMode),
+				mock.WithSharedCA(victim),
+			)
+
+			// Start server proxy serving attacker's certificate (valid under
+			// the shared CAS CA with SAN=attacker.example.com) while Admin API
+			// metadata is served for victim.
+			d := setupDialer(t, setupConfig{
+				testInstance: attacker,
+				reqs: []*mock.Request{
+					mock.InstanceGetSuccess(victim, 1),
+					mock.CreateEphemeralSuccess(victim, 1),
+				},
+				dialerOptions: []Option{
+					withMockDNSResolver(&mockNetResolver{
+						txtEntries: map[string]string{
+							"attacker.example.com": "my-project:my-region:victim-instance",
+						},
+						hostEntries: map[string]string{
+							"attacker.example.com": "127.0.0.1",
+						},
+					}),
+					WithTokenSource(mock.EmptyTokenSource{}),
+					WithDNSResolver(),
+				},
+			})
+
+			_, err := d.Dial(context.Background(), "attacker.example.com")
+			if err == nil {
+				t.Fatal("want dial error for unverified domain name under shared CAS CA, got nil")
+			}
+			if !strings.Contains(fmt.Sprint(err), "not in authorized DNS names") {
+				t.Fatalf("want error mentioning unauthorized DNS name, got: %v", err)
+			}
+		})
 	}
 }
 
@@ -3611,4 +3692,132 @@ func TestWithCredentialsOptionErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+type recordingSlogHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *recordingSlogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *recordingSlogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+
+func (h *recordingSlogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+
+func (h *recordingSlogHandler) WithGroup(_ string) slog.Handler { return h }
+
+func (h *recordingSlogHandler) warnings() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []string
+	for _, r := range h.records {
+		if r.Level == slog.LevelWarn {
+			out = append(out, r.Message)
+		}
+	}
+	return out
+}
+
+func TestDialerWarnsOnceOnDNSCNFallback(t *testing.T) {
+	handler := &recordingSlogHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	inst := mock.NewFakeCSQLInstance(
+		"myProject", "myRegion", "myInstance",
+		mock.WithServerCAMode("GOOGLE_MANAGED_INTERNAL_CA"),
+	)
+
+	t.Run("deduplicates per normalized domain and instance", func(t *testing.T) {
+		debugLog := &recordingDebugLogger{}
+		d := setupDialer(t, setupConfig{
+			testInstance: inst,
+			reqs: []*mock.Request{
+				mock.InstanceGetSuccess(inst, 2),
+				mock.CreateEphemeralSuccess(inst, 2),
+			},
+			dialerOptions: []Option{
+				withMockDNSResolver(&mockNetResolver{
+					txtEntries: map[string]string{
+						"custom.example.com":  "myProject:myRegion:myInstance",
+						"custom.example.com.": "myProject:myRegion:myInstance",
+					},
+				}),
+				WithTokenSource(mock.EmptyTokenSource{}),
+				WithDNSResolver(),
+				WithContextDebugLogger(debugLog),
+			},
+		})
+
+		// Dial twice with the same domain (with and without trailing dot);
+		// warning must fire only once per (normalized domain, instance) per Dialer.
+		for _, name := range []string{"custom.example.com", "custom.example.com."} {
+			conn, err := d.Dial(context.Background(), name)
+			if err != nil {
+				t.Fatalf("Dial(%q) failed: %v", name, err)
+			}
+			_ = conn.Close()
+		}
+		// Case-insensitive spelling also deduplicates against the normalized key.
+		d.warnCNFallback(context.Background(), "CUSTOM.EXAMPLE.COM.", "myProject:myRegion:myInstance")
+
+		warns := handler.warnings()
+		if len(warns) != 1 {
+			t.Fatalf("got %d slog warnings, want 1: %v", len(warns), warns)
+		}
+		for _, wantSub := range []string{
+			"Insecure DNS configuration",
+			"custom.example.com",
+			"myProject:myRegion:myInstance",
+			"CUSTOMER_MANAGED_CAS_CA",
+		} {
+			if !strings.Contains(warns[0], wantSub) {
+				t.Errorf("warning %q missing %q", warns[0], wantSub)
+			}
+		}
+		debugWarnCount := 0
+		for _, line := range debugLog.snapshot() {
+			if strings.Contains(line, "Insecure DNS configuration") {
+				debugWarnCount++
+			}
+		}
+		if debugWarnCount != 1 {
+			t.Errorf("debug logger recorded %d CN fallback warnings, want 1", debugWarnCount)
+		}
+	})
+
+	t.Run("separate dialer tracks its own deduplication state", func(t *testing.T) {
+		d2 := setupDialer(t, setupConfig{
+			testInstance: inst,
+			reqs: []*mock.Request{
+				mock.InstanceGetSuccess(inst, 1),
+				mock.CreateEphemeralSuccess(inst, 1),
+			},
+			dialerOptions: []Option{
+				withMockDNSResolver(&mockNetResolver{
+					txtEntries: map[string]string{
+						"custom.example.com": "myProject:myRegion:myInstance",
+					},
+				}),
+				WithTokenSource(mock.EmptyTokenSource{}),
+				WithDNSResolver(),
+			},
+		})
+		conn, err := d2.Dial(context.Background(), "custom.example.com")
+		if err != nil {
+			t.Fatalf("second dialer Dial failed: %v", err)
+		}
+		_ = conn.Close()
+
+		if got := len(handler.warnings()); got != 2 {
+			t.Fatalf("got %d total slog warnings across 2 dialers, want 2", got)
+		}
+	})
 }

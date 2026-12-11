@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	mathrand "math/rand"
 	"net"
@@ -84,6 +85,10 @@ const (
 	// defaultUniverseDomain is the default value for universe domain.
 	// Universe domain is the default service domain for a given Cloud universe.
 	defaultUniverseDomain = "googleapis.com"
+	// sqlDataDomainCacheTTL bounds how long authoritative DNS names fetched via
+	// GetConnectSettings for DNS-resolved SQL_DATA / ConnectTunnel connections
+	// are cached before re-fetching.
+	sqlDataDomainCacheTTL = 5 * time.Minute
 )
 
 var (
@@ -184,6 +189,11 @@ type sqlDataConnState struct {
 	backoffCounter int
 }
 
+type cachedDNSNames struct {
+	names  []string
+	expiry time.Time
+}
+
 // A Dialer is used to create connections to Cloud SQL instances.
 //
 // Use NewDialer to initialize a Dialer.
@@ -191,6 +201,7 @@ type Dialer struct {
 	lock             sync.RWMutex
 	cache            map[cacheKey]*monitoredCache
 	sqlDataConnState map[cacheKey]*sqlDataConnState
+	sqlDataDNSNames  map[cacheKey]cachedDNSNames
 	keyGenerator     *keyGenerator
 	refreshTimeout   time.Duration
 	// closing is set by the first call to Close, which then closes closed.
@@ -250,6 +261,10 @@ type Dialer struct {
 
 	// applicationName is the name of the application using the dialer.
 	applicationName string
+
+	// cnFallbackWarned deduplicates Subject.CN fallback warnings per
+	// (normalized domainName, instance connection name) for this Dialer.
+	cnFallbackWarned sync.Map
 
 	// computePlatform is the compute_platform metric label. It is either
 	// detected from the environment or set explicitly via WithComputePlatform.
@@ -503,6 +518,7 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 	d := &Dialer{
 		closed:                          make(chan struct{}),
 		sqlDataConnState:                make(map[cacheKey]*sqlDataConnState),
+		sqlDataDNSNames:                 make(map[cacheKey]cachedDNSNames),
 		cache:                           make(map[cacheKey]*monitoredCache),
 		lazyRefresh:                     cfg.lazyRefresh,
 		enableBuiltInMetrics:            cfg.enableBuiltInMetrics,
@@ -883,8 +899,58 @@ func recordDialFailure(ctx context.Context, mr tel.MetricRecorder, attrs tel.Att
 	mr.RecordOpenConnectionCount(ctx, attrs)
 }
 
+// verifySQLDataDomainName verifies that a DNS-resolved domain name is listed
+// in the target instance's authoritative Admin API ConnectSettings metadata
+// before opening a SQL_DATA / ConnectTunnel stream. This prevents DNS TXT/CNAME
+// poisoning from redirecting SQL_DATA sessions to an unauthorized instance.
+func (d *Dialer) verifySQLDataDomainName(ctx context.Context, cn instance.ConnName) error {
+	if !cn.HasDomainName() {
+		return nil
+	}
+	instKey := cacheKey{
+		project: cn.Project(),
+		region:  cn.Region(),
+		name:    cn.Name(),
+	}
+	now := time.Now()
+	d.lock.RLock()
+	cached, ok := d.sqlDataDNSNames[instKey]
+	d.lock.RUnlock()
+	if ok && now.Before(cached.expiry) && cloudsql.IsAllowedDNSName(cn.DomainName(), cached.names) {
+		return nil
+	}
+
+	names, err := cloudsql.FetchAuthoritativeDNSNames(ctx, d.sqladmin, cn)
+	if err != nil {
+		return err
+	}
+	if !cloudsql.IsAllowedDNSName(cn.DomainName(), names) {
+		return errtype.NewDialError(
+			fmt.Sprintf("domain name %q is not in authorized DNS names for instance", cn.DomainName()),
+			cn.String(),
+			nil,
+		)
+	}
+
+	d.lock.Lock()
+	if d.sqlDataDNSNames == nil {
+		d.sqlDataDNSNames = make(map[cacheKey]cachedDNSNames)
+	}
+	d.sqlDataDNSNames[instKey] = cachedDNSNames{
+		names:  names,
+		expiry: time.Now().Add(sqlDataDomainCacheTTL),
+	}
+	d.lock.Unlock()
+	return nil
+}
+
 // connectSQLDataService dials a connection through the SqlDataService.
 func (d *Dialer) connectSQLDataService(ctx context.Context, cn instance.ConnName, cfg dialConfig, startTime time.Time, mr tel.MetricRecorder, attrs tel.Attributes) (net.Conn, error) {
+	if cn.HasDomainName() {
+		if err := d.verifySQLDataDomainName(ctx, cn); err != nil {
+			return nil, err
+		}
+	}
 	key := createKey(cn)
 	onResourceExhausted := func(err error) {
 		d.lock.RLock()
@@ -1245,7 +1311,10 @@ func (d *Dialer) connect(ctx context.Context, cn instance.ConnName, ci cloudsql.
 		}
 	}
 
-	tlsConn := tls.Client(conn, ci.TLSConfig())
+	tlsCfg := ci.TLSConfigWithFallbackWarning(func(domainName, instanceName string) {
+		d.warnCNFallback(ctx, domainName, instanceName)
+	})
+	tlsConn := tls.Client(conn, tlsCfg)
 	err = tlsConn.HandshakeContext(ctx)
 	if err != nil {
 		_ = tlsConn.Close() // best effort close attempt
@@ -1253,6 +1322,19 @@ func (d *Dialer) connect(ctx context.Context, cn instance.ConnName, ci cloudsql.
 	}
 
 	return tlsConn, resolvedIPType, nil
+}
+
+// warnCNFallback logs a warning at most once per (normalized domainName,
+// instance connection name) per Dialer when a DNS-configured connection falls
+// back to Subject.CN verification.
+func (d *Dialer) warnCNFallback(ctx context.Context, domainName, instanceName string) {
+	key := cloudsql.NormalizeDNSName(domainName) + "\x00" + instanceName
+	if _, loaded := d.cnFallbackWarned.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	msg := cloudsql.FormatCNFallbackWarning(domainName, instanceName)
+	slog.WarnContext(ctx, msg)
+	d.logger.Debugf(ctx, "[%v] %s", instanceName, msg)
 }
 
 func isSQLDataUnsupportedError(err error) bool {

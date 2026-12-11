@@ -66,6 +66,7 @@ type metadata struct {
 	serverCACert       []*x509.Certificate
 	serverCAMode       string
 	dnsName            string
+	dnsNames           []string
 	version            string
 	mdxProtocolSupport []string
 }
@@ -183,16 +184,88 @@ func fetchMetadata(
 		serverName = db.DnsName
 	}
 
+	authoritativeDNSNames := collectAuthoritativeDNSNames(db)
+
 	m = metadata{
 		ipAddrs:            ipAddrs,
 		serverCACert:       caCerts,
 		version:            db.DatabaseVersion,
 		dnsName:            serverName,
+		dnsNames:           authoritativeDNSNames,
 		serverCAMode:       db.ServerCaMode,
 		mdxProtocolSupport: db.MdxProtocolSupport,
 	}
 
 	return m, nil
+}
+
+// FetchAuthoritativeDNSNames retrieves the authoritative DNS names for inst
+// from the Cloud SQL Admin API ConnectSettings endpoint without requiring IP
+// addresses, ephemeral certificates, or server CA certificates. It is used to
+// authorize DNS-resolved domain names on SQL_DATA / ConnectTunnel connections.
+func FetchAuthoritativeDNSNames(
+	ctx context.Context, client *sqladmin.Service, inst instance.ConnName,
+) ([]string, error) {
+	if client == nil {
+		return nil, errtype.NewRefreshError("sqladmin client is not initialized", inst.String(), nil)
+	}
+	db, err := retry50x(ctx, func(ctx2 context.Context) (*sqladmin.ConnectSettings, error) {
+		return client.Connect.Get(
+			inst.Project(), inst.Name(),
+		).Context(ctx2).Do()
+	}, exponentialBackoff)
+	if err != nil {
+		return nil, errtype.NewRefreshError("failed to get instance metadata", inst.String(), err)
+	}
+	if db.Region != inst.Region() {
+		msg := fmt.Sprintf(
+			"provided region was mismatched - got %s, want %s",
+			inst.Region(), db.Region,
+		)
+		return nil, errtype.NewConfigError(msg, inst.String())
+	}
+	if db.BackendType != "SECOND_GEN" {
+		return nil, errtype.NewConfigError(
+			"unsupported instance - only Second Generation instances are supported",
+			inst.String(),
+		)
+	}
+	return collectAuthoritativeDNSNames(db), nil
+}
+
+// collectAuthoritativeDNSNames collects all authoritative DNS names returned by
+// the Cloud SQL Admin API ConnectSettings response: dnsNames, legacy dnsName,
+// and non-Google-managed customSubjectAlternativeNames. Any custom SAN matching
+// a Google-managed Cloud SQL suffix (*.sql*.goog) is ignored as defense-in-depth
+// against a rogue BYOCA instance spoofing a victim's write endpoint or instance
+// DNS name.
+func collectAuthoritativeDNSNames(db *sqladmin.ConnectSettings) []string {
+	seen := make(map[string]struct{})
+	var names []string
+	add := func(name string) {
+		norm := normalizeDNSName(name)
+		if norm == "" {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		names = append(names, name)
+	}
+	for _, dnm := range db.DnsNames {
+		if dnm != nil {
+			add(dnm.Name)
+		}
+	}
+	add(db.DnsName)
+	for _, san := range db.CustomSubjectAlternativeNames {
+		if isGoogleManagedCloudSQLDomain(san) {
+			continue
+		}
+		add(san)
+	}
+	return names
 }
 
 // fetchEphemeralCert uses the Cloud SQL Admin API's createEphemeral method to
@@ -379,7 +452,7 @@ func (c adminAPIClient) ConnectionInfo(
 	}
 
 	return NewConnectionInfo(
-		cn, md.dnsName, md.serverCAMode, md.version, md.ipAddrs, md.serverCACert, ec, md.mdxProtocolSupport,
+		cn, md.dnsName, md.dnsNames, md.serverCAMode, md.version, md.ipAddrs, md.serverCACert, ec, md.mdxProtocolSupport,
 	), nil
 }
 

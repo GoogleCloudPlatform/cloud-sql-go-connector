@@ -220,7 +220,11 @@ type ConnectionInfo struct {
 	DBVersion         string
 	// The DNSName is from the ConnectSettings API.
 	// It is used to validate the server identity of the CAS instances.
-	DNSName    string
+	DNSName string
+	// DNSNames contains all authoritative DNS names returned by the
+	// ConnectSettings API (DnsNames, legacy DnsName, and
+	// CustomSubjectAlternativeNames) for this instance.
+	DNSNames   []string
 	Expiration time.Time
 	// Features of the MDX protocol supported by this database
 	MdxProtocolSupport []string
@@ -232,6 +236,7 @@ type ConnectionInfo struct {
 func NewConnectionInfo(
 	cn instance.ConnName,
 	dnsName string,
+	dnsNames []string,
 	serverCAMode string,
 	version string,
 	ipAddrs map[string][]string,
@@ -239,6 +244,11 @@ func NewConnectionInfo(
 	clientCert tls.Certificate,
 	mdxProtocolSupport []string,
 ) ConnectionInfo {
+	var copiedDNSNames []string
+	if len(dnsNames) > 0 {
+		copiedDNSNames = make([]string, len(dnsNames))
+		copy(copiedDNSNames, dnsNames)
+	}
 	return ConnectionInfo{
 		addrs:              ipAddrs,
 		ClientCertificate:  clientCert,
@@ -248,6 +258,7 @@ func NewConnectionInfo(
 		DBVersion:          version,
 		ConnectionName:     cn,
 		DNSName:            dnsName,
+		DNSNames:           copiedDNSNames,
 		MdxProtocolSupport: mdxProtocolSupport,
 	}
 }
@@ -338,26 +349,57 @@ func (c ConnectionInfo) ResolveAddrs(ipType string) ([]string, string, error) {
 	return cp, resolved, nil
 }
 
+// authorizedDNSNames returns all authoritative DNS names from the ConnectSettings
+// metadata for this instance.
+func (c ConnectionInfo) authorizedDNSNames() []string {
+	if len(c.DNSNames) == 0 && c.DNSName == "" {
+		return nil
+	}
+	names := make([]string, 0, len(c.DNSNames)+1)
+	names = append(names, c.DNSNames...)
+	if c.DNSName != "" {
+		names = append(names, c.DNSName)
+	}
+	return names
+}
+
 // TLSConfig constructs a ClientProtocolTLS configuration for the given connection info.
 func (c ConnectionInfo) TLSConfig() *tls.Config {
+	return c.TLSConfigWithFallbackWarning(nil)
+}
+
+// TLSConfigWithFallbackWarning constructs a ClientProtocolTLS configuration
+// for the given connection info, invoking onCNFallback (if non-nil) whenever a
+// DNS-configured connection falls back to Subject.CN verification.
+func (c ConnectionInfo) TLSConfigWithFallbackWarning(onCNFallback func(domainName, instanceName string)) *tls.Config {
 	pool := x509.NewCertPool()
 	for _, caCert := range c.ServerCACert {
 		pool.AddCert(caCert)
 	}
 
+	allowedDNSNames := c.authorizedDNSNames()
+	isCAS := isCASManagedCertificate(c.ServerCAMode)
+
 	var serverName string
+	var sniServerName string
 	if c.ConnectionName.HasDomainName() {
-		// If the connector was configured with a DNS name, use the DNS name from
-		// the configuration to validate the server certificate.
+		// If the connector was configured with a DNS name, validate that it is
+		// authorized by the instance's Admin API metadata before using it as the
+		// TLS ServerName / SAN target.
 		serverName = c.ConnectionName.DomainName()
+		if isAllowedDNSName(serverName, allowedDNSNames) ||
+			isTemporarySQLServerGlobalPrimaryException(serverName, c.DBVersion) {
+			sniServerName = serverName
+		}
 	} else {
 		// If the connector was configured with an Instance Connection Name,
 		// use the DNS name from the instance metadata.
 		serverName = c.DNSName
+		sniServerName = serverName
 	}
 
 	return &tls.Config{
-		ServerName:   serverName,
+		ServerName:   sniServerName,
 		Certificates: []tls.Certificate{c.ClientCertificate},
 		RootCAs:      pool,
 		MinVersion:   tls.VersionTLS13,
@@ -366,7 +408,7 @@ func (c ConnectionInfo) TLSConfig() *tls.Config {
 		// connector to gracefully and securely handle deviations from standard TLS
 		// hostname validation in some existing Cloud SQL certificates.
 		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: verifyPeerCertificateFunc(serverName, c.ConnectionName, pool),
+		VerifyPeerCertificate: verifyPeerCertificateFunc(serverName, c.ConnectionName, pool, allowedDNSNames, isCAS, c.DBVersion, onCNFallback),
 	}
 }
 

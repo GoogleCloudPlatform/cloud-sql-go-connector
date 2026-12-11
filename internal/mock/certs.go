@@ -86,6 +86,52 @@ func NewTLSCertificates(projectName, instanceName string, sans []string, clientC
 	return c
 }
 
+// NewTLSCertificatesWithSharedCA creates a TLSCertificates whose server leaf
+// certificates are signed by the same root/intermediate CA (and accepts the
+// same client CA) as shared, simulating two instances sharing a CAS CA pool.
+func NewTLSCertificatesWithSharedCA(
+	projectName, instanceName string,
+	sans []string,
+	clientCertExpires time.Time,
+	shared *TLSCertificates,
+) *TLSCertificates {
+	oneYear := time.Now().AddDate(1, 0, 0)
+	serverKey := mustGenerateKey()
+	casServerCert := mustBuildSignedCertificate(
+		false,
+		name(""),
+		serverKey,
+		shared.serverIntermediateCaCert,
+		shared.serverIntermediateCaKey,
+		oneYear,
+		sans,
+	)
+	serverCert := mustBuildSignedCertificate(
+		false,
+		name(projectName+":"+instanceName),
+		serverKey,
+		shared.serverCaCert,
+		shared.serverCaKey,
+		oneYear,
+		sans,
+	)
+	return &TLSCertificates{
+		clientCertExpires:          clientCertExpires,
+		projectName:                projectName,
+		instanceName:               instanceName,
+		sans:                       sans,
+		serverCaKey:                shared.serverCaKey,
+		serverCaCert:               shared.serverCaCert,
+		serverIntermediateCaKey:    shared.serverIntermediateCaKey,
+		serverIntermediateCaCert:   shared.serverIntermediateCaCert,
+		clientSigningCaKey:         shared.clientSigningCaKey,
+		clientSigningCACertificate: shared.clientSigningCACertificate,
+		serverKey:                  serverKey,
+		serverCert:                 serverCert,
+		casServerCertificate:       casServerCert,
+	}
+}
+
 // generateSKI Generate public key id. Certificates need to include
 // the key id to make the certificate chain work.
 func generateSKI(pub *rsa.PublicKey) []byte {
