@@ -30,15 +30,54 @@ func TestParseConnName(t *testing.T) {
 			want: ConnName{project: "google.com:project", region: "region", name: "instance"},
 		},
 		{
+			name: "google.com:PROJECT:region-02:my-instance",
+			want: ConnName{project: "google.com:PROJECT", region: "region-02", name: "my-instance"},
+		},
+		{
+			name: "domain-prefix:project:region:instance",
+			want: ConnName{project: "domain-prefix:project", region: "region", name: "instance"},
+		},
+		{
 			name: "project:instance", // missing region
+			want: ConnName{},
+		},
+		{
+			name: "project:region:inst/a#b?c=d", // slash, fragment, and query delimiters
+			want: ConnName{},
+		},
+		{
+			name: "project:region:../other/instance-b", // relative path segments
+			want: ConnName{},
+		},
+		{
+			name: "project/a:region:instance", // slash in project
+			want: ConnName{},
+		},
+		{
+			name: "..:project:region:instance", // dot-segment domain prefix
+			want: ConnName{},
+		},
+		{
+			name: "project:region:inst?c=d", // query delimiter
+			want: ConnName{},
+		},
+		{
+			name: "prefix project:region:instance suffix", // extra surrounding text
+			want: ConnName{},
+		},
+		{
+			name: "google.com:project:region:instance:extra", // extra colon segment
 			want: ConnName{},
 		},
 	}
 
 	for _, tc := range tests {
 		c, err := ParseConnName(tc.name)
-		if err != nil && tc.want != (ConnName{}) {
-			t.Errorf("unexpected error: %e", err)
+		if tc.want != (ConnName{}) && err != nil {
+			t.Errorf("ParseConnName(%q) unexpected error: %v", tc.name, err)
+		}
+		if tc.want == (ConnName{}) && err == nil {
+			t.Errorf("ParseConnName(%q) expected error, got %v", tc.name, c)
 		}
 		if c != tc.want {
 			t.Errorf("ParseConnName(%s) failed: want %v, got %v", tc.name, tc.want, c)

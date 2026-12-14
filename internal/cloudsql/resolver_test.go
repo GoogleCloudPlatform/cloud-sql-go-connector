@@ -25,11 +25,18 @@ import (
 )
 
 type fakeResolver struct {
-	txtEntries   map[string]string
-	cnameEntries map[string]string
+	txtEntries      map[string]string
+	multiTxtEntries map[string][]string
+	cnameEntries    map[string]string
+	txtQueries      []string
+	cnameQueries    []string
 }
 
 func (r *fakeResolver) LookupTXT(_ context.Context, name string) (addrs []string, err error) {
+	r.txtQueries = append(r.txtQueries, name)
+	if vals, ok := r.multiTxtEntries[name]; ok {
+		return vals, nil
+	}
 	if val, ok := r.txtEntries[name]; ok {
 		return []string{val}, nil
 	}
@@ -41,6 +48,7 @@ func (r *fakeResolver) LookupHost(_ context.Context, name string) (addrs []strin
 }
 
 func (r *fakeResolver) LookupCNAME(_ context.Context, name string) (string, error) {
+	r.cnameQueries = append(r.cnameQueries, name)
 	if val, ok := r.cnameEntries[name]; ok {
 		return val, nil
 	}
@@ -240,7 +248,9 @@ func TestDNSInstanceNameResolver_Lookup_Success_CnameChainTxt(t *testing.T) {
 	dnsName := "name1.example.com"
 	cname2 := "name2.example.com"
 	cname3 := "name3.example.com"
-	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", cname3)
+	// Preserves originally configured dnsName so TLS verification validates the
+	// configured domain rather than an intermediate CNAME target.
+	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", dnsName)
 
 	r := dnsInstanceConnectionNameResolver{
 		dnsResolver: &fakeResolver{
@@ -336,5 +346,258 @@ func TestDNSInstanceNameResolver_Lookup_Fails_GlobalDirect(t *testing.T) {
 	wantMsg := "no DNS record found for"
 	if !strings.Contains(err.Error(), wantMsg) {
 		t.Fatalf("want = %v, got = %v", wantMsg, err)
+	}
+}
+
+func TestDNSInstanceNameResolver_PreservesTrailingDot(t *testing.T) {
+	t.Run("relative domain without trailing dot is passed through unchanged", func(t *testing.T) {
+		fr := &fakeResolver{
+			txtEntries: map[string]string{
+				"db.example.com": "my-project:my-region:my-instance",
+			},
+		}
+		r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+		got, err := r.Resolve(context.Background(), "db.example.com")
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if got.DomainName() != "db.example.com" {
+			t.Fatalf("got DomainName %q, want %q", got.DomainName(), "db.example.com")
+		}
+		if len(fr.cnameQueries) != 1 || fr.cnameQueries[0] != "db.example.com" {
+			t.Fatalf("LookupCNAME queries = %v, want [db.example.com]", fr.cnameQueries)
+		}
+		if len(fr.txtQueries) != 1 || fr.txtQueries[0] != "db.example.com" {
+			t.Fatalf("LookupTXT queries = %v, want [db.example.com]", fr.txtQueries)
+		}
+	})
+
+	t.Run("absolute domain with trailing dot stays absolute when no CNAME exists", func(t *testing.T) {
+		// Go's net.Resolver.LookupCNAME returns the canonical name (with trailing dot)
+		// when no CNAME record exists. Resolve must treat that as no-CNAME and query
+		// TXT with the trailing dot preserved (without retrying without the dot).
+		fr := &fakeResolver{
+			cnameEntries: map[string]string{
+				"db.example.com.": "db.example.com.",
+			},
+			txtEntries: map[string]string{
+				"db.example.com.": "my-project:my-region:my-instance",
+			},
+		}
+		r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+		got, err := r.Resolve(context.Background(), "db.example.com.")
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if got.DomainName() != "db.example.com." {
+			t.Fatalf("got DomainName %q, want %q", got.DomainName(), "db.example.com.")
+		}
+		if len(fr.cnameQueries) != 1 || fr.cnameQueries[0] != "db.example.com." {
+			t.Fatalf("LookupCNAME queries = %v, want [db.example.com.]", fr.cnameQueries)
+		}
+		if len(fr.txtQueries) != 1 || fr.txtQueries[0] != "db.example.com." {
+			t.Fatalf("LookupTXT queries = %v, want [db.example.com.]", fr.txtQueries)
+		}
+	})
+
+	t.Run("absolute domain and CNAME targets preserve trailing dot across hops", func(t *testing.T) {
+		fr := &fakeResolver{
+			cnameEntries: map[string]string{
+				"write.cluster.global.sql-psc.goog.": "target.example.com.",
+			},
+			txtEntries: map[string]string{
+				"target.example.com.": "my-project:my-region:my-instance",
+			},
+		}
+		r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+		got, err := r.Resolve(context.Background(), "write.cluster.global.sql-psc.goog.")
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if got.DomainName() != "write.cluster.global.sql-psc.goog." {
+			t.Fatalf("got DomainName %q, want %q", got.DomainName(), "write.cluster.global.sql-psc.goog.")
+		}
+		wantCname := []string{"write.cluster.global.sql-psc.goog.", "target.example.com."}
+		if len(fr.cnameQueries) != len(wantCname) || fr.cnameQueries[0] != wantCname[0] || fr.cnameQueries[1] != wantCname[1] {
+			t.Fatalf("LookupCNAME queries = %v, want %v", fr.cnameQueries, wantCname)
+		}
+		wantTxt := []string{"target.example.com."}
+		if len(fr.txtQueries) != len(wantTxt) || fr.txtQueries[0] != wantTxt[0] {
+			t.Fatalf("LookupTXT queries = %v, want %v", fr.txtQueries, wantTxt)
+		}
+	})
+}
+
+func TestDNSInstanceNameResolver_RejectsAmbiguousMultiTXT(t *testing.T) {
+	t.Run("fails closed when multiple distinct valid ICNs exist", func(t *testing.T) {
+		fr := &fakeResolver{
+			multiTxtEntries: map[string][]string{
+				"ambiguous.example.com": {
+					"project-a:us-central1:instance-a",
+					"project-b:us-central1:instance-b",
+				},
+			},
+		}
+		r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+		_, err := r.Resolve(context.Background(), "ambiguous.example.com")
+		if err == nil {
+			t.Fatal("expected error for multiple distinct valid TXT records, got nil")
+		}
+		if !strings.Contains(err.Error(), "multiple valid Cloud SQL instance connection names") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("ignores non-ICN TXT records and deduplicates identical valid ICNs", func(t *testing.T) {
+		want, _ := instance.ParseConnNameWithDomainName("my-project:us-central1:my-instance", "mixed.example.com")
+		fr := &fakeResolver{
+			multiTxtEntries: map[string][]string{
+				"mixed.example.com": {
+					"v=spf1 include:_spf.google.com ~all",
+					"my-project:us-central1:my-instance",
+					"my-project:us-central1:my-instance",
+				},
+			},
+		}
+		r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+		got, err := r.Resolve(context.Background(), "mixed.example.com")
+		if err != nil {
+			t.Fatalf("Resolve failed: %v", err)
+		}
+		if got != want {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+}
+
+func TestDNSInstanceNameResolver_PrefersCNAMEOverTXT(t *testing.T) {
+	dnsName := "db.example.com"
+	cnameTarget := "0123456789ab.fedcba9876543.europe-north2.sql-psc.goog"
+	realConnName := "project-a:europe-north2:instance-a"
+	want, _ := instance.ParseConnNameWithDomainName(realConnName, dnsName)
+
+	client, cleanup, err := mock.NewSQLAdminService(
+		context.Background(),
+		mock.ResolveConnectSettingsSuccess(cnameTarget+".", "europe-north2", realConnName, 1),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	fr := &fakeResolver{
+		cnameEntries: map[string]string{
+			dnsName: cnameTarget,
+		},
+		txtEntries: map[string]string{
+			dnsName: "project-b:us-central1:instance-b",
+		},
+	}
+	r := dnsInstanceConnectionNameResolver{
+		dnsResolver: fr,
+		client:      client,
+	}
+	got, err := r.Resolve(context.Background(), dnsName)
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if got != want {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if len(fr.txtQueries) != 0 {
+		t.Fatalf("expected 0 LookupTXT queries when CNAME exists, got %v", fr.txtQueries)
+	}
+}
+
+func TestDNSInstanceNameResolver_LookupCNAMEEdgeCases(t *testing.T) {
+	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", "db.example.com")
+	equalStrings := func(got, want []string) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	tcs := []struct {
+		desc         string
+		cnameEntries map[string]string
+		txtEntries   map[string]string
+		wantCname    []string
+		wantTxt      []string
+	}{
+		{
+			desc: "dotless TXT-only domain ignores search-domain suffix match",
+			cnameEntries: map[string]string{
+				"db.example.com": "db.example.com.corp.internal.",
+			},
+			txtEntries: map[string]string{
+				"db.example.com": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "db.example.com."},
+			wantTxt:   []string{"db.example.com"},
+		},
+		{
+			desc: "dotless domain follows real CNAME returned by absolute lookup",
+			cnameEntries: map[string]string{
+				"db.example.com":  "db.example.com.corp.internal.",
+				"db.example.com.": "target.example.net.",
+			},
+			txtEntries: map[string]string{
+				"target.example.net.": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "db.example.com.", "target.example.net."},
+			wantTxt:   []string{"target.example.net."},
+		},
+		{
+			desc: "dotless domain follows real CNAME sharing domain prefix",
+			cnameEntries: map[string]string{
+				"db.example.com":  "db.example.com.other.example.net.",
+				"db.example.com.": "db.example.com.other.example.net.",
+			},
+			txtEntries: map[string]string{
+				"db.example.com.other.example.net.": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "db.example.com.", "db.example.com.other.example.net."},
+			wantTxt:   []string{"db.example.com.other.example.net."},
+		},
+		{
+			desc: "mixed-case CNAME target is lowercased while preserving trailing dot",
+			cnameEntries: map[string]string{
+				"db.example.com": "Target.Example.NET.",
+			},
+			txtEntries: map[string]string{
+				"target.example.net.": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "target.example.net."},
+			wantTxt:   []string{"target.example.net."},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			fr := &fakeResolver{
+				cnameEntries: tc.cnameEntries,
+				txtEntries:   tc.txtEntries,
+			}
+			r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+			got, err := r.Resolve(context.Background(), "db.example.com")
+			if err != nil {
+				t.Fatalf("Resolve failed: %v", err)
+			}
+			if got != want {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			if !equalStrings(fr.cnameQueries, tc.wantCname) {
+				t.Fatalf("LookupCNAME queries = %v, want %v", fr.cnameQueries, tc.wantCname)
+			}
+			if !equalStrings(fr.txtQueries, tc.wantTxt) {
+				t.Fatalf("LookupTXT queries = %v, want %v", fr.txtQueries, tc.wantTxt)
+			}
+		})
 	}
 }

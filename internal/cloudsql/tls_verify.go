@@ -18,11 +18,44 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log/slog"
+	"regexp"
 	"strings"
 
 	"cloud.google.com/go/cloudsqlconn/errtype"
 	"cloud.google.com/go/cloudsqlconn/instance"
 )
+
+// TODO: Remove this temporary pattern once ConnectSettings.dnsNames
+// includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
+var sqlServerGlobalPrimaryDNSPattern = regexp.MustCompile(
+	`^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.global\.sql-psa(?:-autopush)?\.goog$`,
+)
+
+// regionalGoogleManagedDNSPattern matches regional Google-managed Cloud SQL DNS
+// names (including -autopush suffixes) and captures the project label and region.
+var regionalGoogleManagedDNSPattern = regexp.MustCompile(
+	`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.sql(?:-psa|-psc)?(?:-autopush)?\.goog$`,
+)
+
+// googleManagedCloudSQLDNSPattern matches Google-managed Cloud SQL DNS suffixes
+// (*.sql.goog, *.sql-psa.goog, *.sql-psc.goog, *.sql-psa-autopush.goog, etc.).
+// These domains must only be authorized via ConnectSettings.dnsNames/dnsName
+// (never via customSubjectAlternativeNames) and must never fall back to
+// Subject.CN verification when absent from ConnectSettings.
+var googleManagedCloudSQLDNSPattern = regexp.MustCompile(
+	`^[^.\s]+(?:\.[^.\s]+)*\.sql(?:-[a-z0-9-]+)?\.goog$`,
+)
+
+type verifyPeerCertOptions struct {
+	serverName      string
+	connName        instance.ConnName
+	roots           *x509.CertPool
+	allowedDNSNames []string
+	isCAS           bool
+	dbVersion       string
+	onCNFallback    func(domainName, instanceName string)
+}
 
 // verifyPeerCertificateFunc creates a VerifyPeerCertificate function with the
 // custom ClientProtocolTLS verification logic to gracefully and securely handle deviations
@@ -34,15 +67,23 @@ import (
 //  1. Verify the server cert CA, using the CA certs from the instance metadata.
 //     Reject the certificate if the CA is invalid.
 //
-//  2. Check that the server cert contains a SubjectAlternativeName matching the
-//     DNS name in the connector configuration OR the DNS Name from the instance
-//     metadata
+//  2. If the connector was configured with a domain name (or resolved one via
+//     DNS), verify that the domain name appears in the target instance's
+//     authoritative Admin API metadata (dnsNames, legacy dnsName, or
+//     customSubjectAlternativeNames). Under shared CAS CA pools, unverified
+//     domain names must not be accepted via SAN matching; reject immediately for
+//     CAS-managed certificates, or fall back strictly to Subject.CN matching for
+//     legacy per-instance internal CA certificates.
 //
-//  3. If the SubjectAlternativeName does not match, and if the server cert
-//     Subject.CN field is not empty, check that the Subject.CN field contains
-//     the instance name.
+//  3. Check that the server cert contains a SubjectAlternativeName matching the
+//     authorized domain name in the connector configuration OR the DNS Name from
+//     the instance metadata.
 //
-//     Reject the certificate if both the #2 SAN check and #3 CN checks fail.
+//  4. If the SubjectAlternativeName does not match, and the certificate is not
+//     CAS-managed (and strict SAN matching is not required), check that the
+//     Subject.CN field is not empty and contains the instance name.
+//
+//     Reject the certificate if both the SAN check and CN checks fail.
 //
 // To summarize the deviations from standard ClientProtocolTLS hostname verification:
 //
@@ -64,8 +105,17 @@ import (
 // server certificate. The client should fall back to validating the hostname
 // using the instance name in the Subject.CN field.
 func verifyPeerCertificateFunc(
-	serverName string, cn instance.ConnName, roots *x509.CertPool,
+	opts verifyPeerCertOptions,
 ) func(certs [][]byte, chain [][]*x509.Certificate) error {
+	cn := opts.connName
+	instanceName := fmt.Sprintf("%s:%s:%s", cn.Project(), cn.Region(), cn.Name())
+	notifyCNFallback := func(domainName string) {
+		if opts.onCNFallback != nil {
+			opts.onCNFallback(domainName, instanceName)
+			return
+		}
+		slog.Warn(FormatCNFallbackWarning(domainName, instanceName))
+	}
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errtype.NewDialError(
@@ -88,7 +138,7 @@ func verifyPeerCertificateFunc(
 
 		// Verify the validity of the certificate chain
 		_, err = serverCert.Verify(x509.VerifyOptions{
-			Roots: roots,
+			Roots: opts.roots,
 		})
 		if err != nil {
 			err = &tls.CertificateVerificationError{
@@ -100,25 +150,81 @@ func verifyPeerCertificateFunc(
 			)
 		}
 
+		// When dialed via a domain name, verify that it appears in the target
+		// instance's authoritative Admin API DNS names before accepting a SAN
+		// match.
+		requireStrictSAN := false
+		effectiveServerName := opts.serverName
+		if cn.HasDomainName() {
+			authorized := IsAllowedDNSName(cn.DomainName(), opts.allowedDNSNames)
+			tempSQLServerException := !authorized &&
+				isTemporarySQLServerGlobalPrimaryException(cn.DomainName(), opts.dbVersion, opts.allowedDNSNames, opts.serverName, opts.isCAS)
+			if !authorized && !tempSQLServerException {
+				if opts.isCAS || isGoogleManagedCloudSQLDomain(cn.DomainName()) {
+					return &tls.CertificateVerificationError{
+						UnverifiedCertificates: certs,
+						Err: fmt.Errorf(
+							"domain name %q is not in authorized DNS names for instance %q",
+							cn.DomainName(), cn.String(),
+						),
+					}
+				}
+				if cnErr := verifyCn(cn, serverCert); cnErr != nil {
+					return &tls.CertificateVerificationError{
+						UnverifiedCertificates: certs,
+						Err: fmt.Errorf(
+							"domain name %q is not in authorized DNS names for instance %q: %w",
+							cn.DomainName(), cn.String(), cnErr,
+						),
+					}
+				}
+				notifyCNFallback(cn.DomainName())
+				return nil
+			}
+			requireStrictSAN = tempSQLServerException
+			effectiveServerName = cn.DomainName()
+		}
+
 		var serverNameErr error
 
-		if serverName == "" {
+		if effectiveServerName == "" {
+			if opts.isCAS {
+				return &tls.CertificateVerificationError{
+					UnverifiedCertificates: certs,
+					Err: fmt.Errorf(
+						"instance %q has no DNS name in metadata for CAS certificate verification",
+						cn.String(),
+					),
+				}
+			}
 			// The instance has no DNS name.
 			// Verify only the CN
 			return verifyCn(cn, serverCert)
 		}
 
-		// The instance has a DNS name.
-		// Check without trailing dot first
-		serverName = strings.TrimSuffix(serverName, ".")
-		serverNameErr = serverCert.VerifyHostname(serverName)
+		// The instance has an authoritative DNS name.
+		// Check without trailing dot first.
+		trimmedServerName := strings.TrimSuffix(effectiveServerName, ".")
+		if trimmedServerName == "" {
+			return &tls.CertificateVerificationError{
+				UnverifiedCertificates: certs,
+				Err:                    fmt.Errorf("server DNS name %q is invalid", effectiveServerName),
+			}
+		}
+		serverNameErr = serverCert.VerifyHostname(trimmedServerName)
 
 		if serverNameErr != nil {
 			// If that failed, add the trailing dot and check again
-			serverNameErr = serverCert.VerifyHostname(serverName + ".")
+			serverNameErr = serverCert.VerifyHostname(trimmedServerName + ".")
 		}
 
 		if serverNameErr != nil {
+			if requireStrictSAN || opts.isCAS {
+				return &tls.CertificateVerificationError{
+					UnverifiedCertificates: certs,
+					Err:                    serverNameErr,
+				}
+			}
 			// If that failed, verify the CN field.
 			cnErr := verifyCn(cn, serverCert)
 			if cnErr != nil {
@@ -129,6 +235,9 @@ func verifyPeerCertificateFunc(
 				}
 				return serverNameErr
 			}
+			if cn.HasDomainName() {
+				notifyCNFallback(cn.DomainName())
+			}
 		}
 
 		// All checks passed
@@ -136,13 +245,116 @@ func verifyPeerCertificateFunc(
 	}
 }
 
+// FormatCNFallbackWarning returns the warning message logged when a
+// DNS-configured connection falls back to Subject.CN verification because the
+// server certificate could not verify the configured hostname.
+func FormatCNFallbackWarning(domainName, instanceName string) string {
+	return fmt.Sprintf(
+		"Insecure DNS configuration for %q on Cloud SQL instance %q: "+
+			"server certificate could not verify the configured hostname and fell back to Subject CN. "+
+			"To secure this connection, configure a custom SAN using CUSTOMER_MANAGED_CAS_CA or "+
+			"connect using an instance connection name or Google-managed DNS name.",
+		domainName, instanceName,
+	)
+}
+
+// NormalizeDNSName removes at most one trailing dot and lowercases name for
+// case-insensitive DNS name comparison.
+func NormalizeDNSName(name string) string {
+	return strings.ToLower(strings.TrimSuffix(name, "."))
+}
+
+// IsAllowedDNSName reports whether name matches one of the authoritative DNS
+// names returned by the Cloud SQL Admin API for the target instance.
+func IsAllowedDNSName(name string, allowed []string) bool {
+	normName := NormalizeDNSName(name)
+	if normName == "" {
+		return false
+	}
+	for _, a := range allowed {
+		if normAllowed := NormalizeDNSName(a); normAllowed != "" && normAllowed == normName {
+			return true
+		}
+	}
+	return false
+}
+
+// isTemporarySQLServerGlobalPrimaryException reports whether a configured
+// domain name matches the SQL Server Enterprise Plus PSA globalPrimaryDnsName
+// format for a SQL Server instance in the same project.
+//
+// When regional Google-managed DNS names are present in metadata, label 3 of
+// domainName must match label 2 of at least one regional name. When none are
+// present, the exception is rejected for CAS-managed certificates and allowed
+// for legacy internal-CA instances (where strict SAN matching still applies).
+//
+// TODO: Remove this temporary exception once ConnectSettings.dnsNames
+// includes globalPrimaryDnsName for SQL Server Enterprise Plus instances in prod.
+func isTemporarySQLServerGlobalPrimaryException(
+	domainName, dbVersion string,
+	allowedDNSNames []string,
+	serverName string,
+	isCAS bool,
+) bool {
+	if !strings.HasPrefix(strings.ToUpper(dbVersion), "SQLSERVER") {
+		return false
+	}
+	matches := sqlServerGlobalPrimaryDNSPattern.FindStringSubmatch(NormalizeDNSName(domainName))
+	if matches == nil {
+		return false
+	}
+	projectLabel := matches[1]
+
+	hasRegionalDNS := false
+	matchesProject := func(candidate string) bool {
+		rm := regionalGoogleManagedDNSPattern.FindStringSubmatch(NormalizeDNSName(candidate))
+		if rm == nil || rm[2] == "global" {
+			return false
+		}
+		hasRegionalDNS = true
+		return rm[1] == projectLabel
+	}
+	for _, name := range allowedDNSNames {
+		if matchesProject(name) {
+			return true
+		}
+	}
+	if serverName != "" && matchesProject(serverName) {
+		return true
+	}
+	if hasRegionalDNS {
+		return false
+	}
+	return !isCAS
+}
+
+// isGoogleManagedCloudSQLDomain reports whether name is under a Google-managed
+// Cloud SQL DNS suffix (*.sql.goog, *.sql-psa.goog, *.sql-psc.goog, etc.).
+func isGoogleManagedCloudSQLDomain(name string) bool {
+	normName := NormalizeDNSName(name)
+	if normName == "" {
+		return false
+	}
+	return googleManagedCloudSQLDNSPattern.MatchString(normName)
+}
+
+// isCASManagedCertificate reports whether serverCAMode uses a shared CAS CA
+// pool (GOOGLE_MANAGED_CAS_CA, CUSTOMER_MANAGED_CAS_CA, or any future non-legacy
+// CA mode) rather than a legacy per-instance internal CA.
+func isCASManagedCertificate(serverCAMode string) bool {
+	return serverCAMode != "" &&
+		serverCAMode != "CA_MODE_UNSPECIFIED" &&
+		serverCAMode != "GOOGLE_MANAGED_INTERNAL_CA"
+}
+
 func verifyCn(cn instance.ConnName, cert *x509.Certificate) error {
+	certInstanceName := fmt.Sprintf("%s:%s", cn.Project(), cn.Name())
 	// Reject CN check if the certificate CN field is empty
 	if cert.Subject.CommonName == "" {
 		return errtype.NewDialError(
 			fmt.Sprintf(
 				"certificate CN was empty, expected %q",
-				cert.Subject.CommonName,
+				certInstanceName,
 			),
 			cn.String(),
 			nil,
@@ -150,7 +362,6 @@ func verifyCn(cn instance.ConnName, cert *x509.Certificate) error {
 	}
 
 	// Verify the CN field matches the instance name
-	certInstanceName := fmt.Sprintf("%s:%s", cn.Project(), cn.Name())
 	if cert.Subject.CommonName != certInstanceName {
 		return errtype.NewDialError(
 			fmt.Sprintf(

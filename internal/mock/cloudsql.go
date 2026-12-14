@@ -58,9 +58,12 @@ type FakeCSQLInstance struct {
 
 	// DNSName is the legacy field
 	// DNSNames supersedes DNSName.
-	DNSName    string
-	MissingSAN string
-	DNSNames   []*sqladmin.DnsNameMapping
+	DNSName                       string
+	MissingSAN                    string
+	DNSNames                      []*sqladmin.DnsNameMapping
+	CustomSubjectAlternativeNames []string
+
+	sharedCertsFrom *TLSCertificates
 
 	useStandardTLSValidation bool
 	serverCAMode             string
@@ -157,6 +160,24 @@ func WithDNSMapping(name, dnsScope, connectionType string) FakeCSQLInstanceOptio
 				Name:           name,
 				DnsScope:       dnsScope,
 				ConnectionType: connectionType})
+	}
+}
+
+// WithCustomSANs adds entries to ConnectSettings.CustomSubjectAlternativeNames
+// and includes them as SANs on the mock server certificate (unless excluded by
+// WithMissingSAN).
+func WithCustomSANs(sans ...string) FakeCSQLInstanceOption {
+	return func(f *FakeCSQLInstance) {
+		f.CustomSubjectAlternativeNames = append(f.CustomSubjectAlternativeNames, sans...)
+	}
+}
+
+// WithSharedCA configures the mock instance's server certificates to be signed
+// by the same root, intermediate, and client CA keys as other, simulating two
+// instances under a shared CAS CA pool.
+func WithSharedCA(other FakeCSQLInstance) FakeCSQLInstanceOption {
+	return func(f *FakeCSQLInstance) {
+		f.sharedCertsFrom = other.certs
 	}
 }
 
@@ -259,11 +280,21 @@ func NewFakeCSQLInstance(project, region, name string, opts ...FakeCSQLInstanceO
 			sanNames = append(sanNames, dnm.Name)
 		}
 	}
+	for _, san := range f.CustomSubjectAlternativeNames {
+		if san != f.MissingSAN {
+			sanNames = append(sanNames, san)
+		}
+	}
 	if len(sanNames) > 0 {
 		f.useStandardTLSValidation = true
 	}
 
-	certs := NewTLSCertificates(project, name, sanNames, f.certExpiry)
+	var certs *TLSCertificates
+	if f.sharedCertsFrom != nil {
+		certs = NewTLSCertificatesWithSharedCA(project, name, sanNames, f.certExpiry, f.sharedCertsFrom)
+	} else {
+		certs = NewTLSCertificates(project, name, sanNames, f.certExpiry)
+	}
 
 	f.Key = certs.serverKey
 	f.Cert = certs.serverCert
