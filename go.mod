@@ -3,11 +3,11 @@ module cloud.google.com/go/cloudsqlconn
 go 1.26.0
 
 require (
-	cloud.google.com/go/auth v0.24.5
+	cloud.google.com/go/auth v0.24.6
 	cloud.google.com/go/auth/oauth2adapt v0.3.1
 	cloud.google.com/go/compute/metadata v0.10.0
 	cloud.google.com/go/monitoring v1.32.1
-	cloud.google.com/go/sql v0.7.0
+	cloud.google.com/go/sql v0.8.0
 	// Pinned: v0.61.0+ prints a deprecation notice to the standard logger on
 	// first use, which every application would see once metrics are on by
 	// default. Replace with an OTLP or in-house exporter before bumping.
@@ -25,9 +25,9 @@ require (
 	golang.org/x/net v0.65.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/time v0.16.0
-	google.golang.org/api v0.317.0
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261202194610-22e8acf14972
-	google.golang.org/grpc v1.85.1
+	google.golang.org/api v0.318.0
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb
+	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
 
@@ -58,5 +58,5 @@ require (
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto v0.0.0-20261202194610-22e8acf14972 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261202194610-22e8acf14972 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
 )
