@@ -3725,10 +3725,14 @@ func (h *recordingSlogHandler) warnings() []string {
 }
 
 func TestDialerWarnsOnceOnDNSCNFallback(t *testing.T) {
-	handler := &recordingSlogHandler{}
-	prev := slog.Default()
-	slog.SetDefault(slog.New(handler))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	installHandler := func(t *testing.T) *recordingSlogHandler {
+		t.Helper()
+		handler := &recordingSlogHandler{}
+		prev := slog.Default()
+		slog.SetDefault(slog.New(handler))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+		return handler
+	}
 
 	inst := mock.NewFakeCSQLInstance(
 		"myProject", "myRegion", "myInstance",
@@ -3736,6 +3740,7 @@ func TestDialerWarnsOnceOnDNSCNFallback(t *testing.T) {
 	)
 
 	t.Run("deduplicates per normalized domain and instance", func(t *testing.T) {
+		handler := installHandler(t)
 		debugLog := &recordingDebugLogger{}
 		d := setupDialer(t, setupConfig{
 			testInstance: inst,
@@ -3794,27 +3799,45 @@ func TestDialerWarnsOnceOnDNSCNFallback(t *testing.T) {
 	})
 
 	t.Run("separate dialer tracks its own deduplication state", func(t *testing.T) {
-		d2 := setupDialer(t, setupConfig{
-			testInstance: inst,
-			reqs: []*mock.Request{
-				mock.InstanceGetSuccess(inst, 1),
-				mock.CreateEphemeralSuccess(inst, 1),
-			},
-			dialerOptions: []Option{
-				withMockDNSResolver(&mockNetResolver{
-					txtEntries: map[string]string{
-						"custom.example.com": "myProject:myRegion:myInstance",
-					},
-				}),
-				WithTokenSource(mock.EmptyTokenSource{}),
-				WithDNSResolver(),
-			},
-		})
-		conn, err := d2.Dial(context.Background(), "custom.example.com")
+		handler := installHandler(t)
+		newDialer := func(skipServer bool) *Dialer {
+			d := setupDialer(t, setupConfig{
+				testInstance: inst,
+				skipServer:   skipServer,
+				reqs: []*mock.Request{
+					mock.InstanceGetSuccess(inst, 1),
+					mock.CreateEphemeralSuccess(inst, 1),
+				},
+				dialerOptions: []Option{
+					withMockDNSResolver(&mockNetResolver{
+						txtEntries: map[string]string{
+							"custom.example.com": "myProject:myRegion:myInstance",
+						},
+					}),
+					WithTokenSource(mock.EmptyTokenSource{}),
+					WithDNSResolver(),
+				},
+			})
+			t.Cleanup(func() { _ = d.Close() })
+			return d
+		}
+
+		d1 := newDialer(false)
+		conn1, err := d1.Dial(context.Background(), "custom.example.com")
+		if err != nil {
+			t.Fatalf("first dialer Dial failed: %v", err)
+		}
+		_ = conn1.Close()
+		if got := len(handler.warnings()); got != 1 {
+			t.Fatalf("got %d slog warnings after first dialer, want 1", got)
+		}
+
+		d2 := newDialer(true)
+		conn2, err := d2.Dial(context.Background(), "custom.example.com")
 		if err != nil {
 			t.Fatalf("second dialer Dial failed: %v", err)
 		}
-		_ = conn.Close()
+		_ = conn2.Close()
 
 		if got := len(handler.warnings()); got != 2 {
 			t.Fatalf("got %d total slog warnings across 2 dialers, want 2", got)

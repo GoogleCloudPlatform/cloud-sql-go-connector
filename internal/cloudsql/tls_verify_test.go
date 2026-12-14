@@ -139,7 +139,12 @@ func TestVerifyCertificate(t *testing.T) {
 					roots.AddCert(serverChain[i])
 				}
 
-				verifyFunc := verifyPeerCertificateFunc(tc.serverName, icn, roots, nil, useCAS == "cas", "", nil)
+				verifyFunc := verifyPeerCertificateFunc(verifyPeerCertOptions{
+					serverName: tc.serverName,
+					connName:   icn,
+					roots:      roots,
+					isCAS:      useCAS == "cas",
+				})
 				err := verifyFunc(serverChainRaw, nil)
 
 				wantValid := tc.valid && !(useCAS == "cas" && tc.rejectCAS)
@@ -491,7 +496,14 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 			if serverName == "" {
 				serverName = tc.domainName
 			}
-			verifyFunc := verifyPeerCertificateFunc(serverName, icn, roots, tc.allowedDNSNames, tc.isCAS, tc.dbVersion, nil)
+			verifyFunc := verifyPeerCertificateFunc(verifyPeerCertOptions{
+				serverName:      serverName,
+				connName:        icn,
+				roots:           roots,
+				allowedDNSNames: tc.allowedDNSNames,
+				isCAS:           tc.isCAS,
+				dbVersion:       tc.dbVersion,
+			})
 			err = verifyFunc(serverChainRaw, nil)
 
 			if err != nil && tc.valid {
@@ -667,19 +679,19 @@ func TestVerifyCertificateCNFallbackWarning(t *testing.T) {
 
 			var warnedDomain, warnedInst string
 			var warnCount int
-			verifyFunc := verifyPeerCertificateFunc(
-				tc.serverName,
-				icn,
-				roots,
-				tc.allowedDNSNames,
-				tc.isCAS,
-				tc.dbVersion,
-				func(domainName, instanceName string) {
+			verifyFunc := verifyPeerCertificateFunc(verifyPeerCertOptions{
+				serverName:      tc.serverName,
+				connName:        icn,
+				roots:           roots,
+				allowedDNSNames: tc.allowedDNSNames,
+				isCAS:           tc.isCAS,
+				dbVersion:       tc.dbVersion,
+				onCNFallback: func(domainName, instanceName string) {
 					warnCount++
 					warnedDomain = domainName
 					warnedInst = instanceName
 				},
-			)
+			})
 			err = verifyFunc(serverChainRaw, nil)
 
 			if tc.wantValid && err != nil {

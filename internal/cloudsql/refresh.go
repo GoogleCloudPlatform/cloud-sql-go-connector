@@ -243,7 +243,7 @@ func collectAuthoritativeDNSNames(db *sqladmin.ConnectSettings) []string {
 	seen := make(map[string]struct{})
 	var names []string
 	add := func(name string) {
-		norm := normalizeDNSName(name)
+		norm := NormalizeDNSName(name)
 		if norm == "" {
 			return
 		}

@@ -180,11 +180,11 @@ func TestRefreshCollectsAuthoritativeDNSNames(t *testing.T) {
 		"custom1.example.com",
 		"custom2.example.com",
 	} {
-		if !isAllowedDNSName(want, rr.DNSNames) {
+		if !IsAllowedDNSName(want, rr.DNSNames) {
 			t.Errorf("expected %q in authoritative DNSNames %v", want, rr.DNSNames)
 		}
 	}
-	if isAllowedDNSName("unauthorized.example.com", rr.DNSNames) {
+	if IsAllowedDNSName("unauthorized.example.com", rr.DNSNames) {
 		t.Errorf("unexpected unauthorized.example.com in DNSNames %v", rr.DNSNames)
 	}
 }
@@ -687,13 +687,13 @@ func TestCollectAuthoritativeDNSNames_FiltersGoogleManagedCustomSANs(t *testing.
 	}
 
 	got := collectAuthoritativeDNSNames(db)
-	if !isAllowedDNSName("attacker.proj.us-central1.sql-psc.goog", got) {
+	if !IsAllowedDNSName("attacker.proj.us-central1.sql-psc.goog", got) {
 		t.Errorf("expected DnsNames entry to be allowed, got %v", got)
 	}
-	if !isAllowedDNSName("legacy.us-central1.sql.goog", got) {
+	if !IsAllowedDNSName("legacy.us-central1.sql.goog", got) {
 		t.Errorf("expected legacy DnsName entry to be allowed, got %v", got)
 	}
-	if !isAllowedDNSName("db.customer.example.com", got) {
+	if !IsAllowedDNSName("db.customer.example.com", got) {
 		t.Errorf("expected non-Google custom SAN to be allowed, got %v", got)
 	}
 	for _, spoofed := range []string{
@@ -702,7 +702,7 @@ func TestCollectAuthoritativeDNSNames_FiltersGoogleManagedCustomSANs(t *testing.
 		"primary.grp.victimproj.global.sql-psa-autopush.goog",
 		"victim.us-central1.sql.goog",
 	} {
-		if isAllowedDNSName(spoofed, got) {
+		if IsAllowedDNSName(spoofed, got) {
 			t.Errorf("expected Google-managed custom SAN %q to be filtered out, got %v", spoofed, got)
 		}
 	}

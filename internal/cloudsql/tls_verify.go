@@ -47,6 +47,16 @@ var googleManagedCloudSQLDNSPattern = regexp.MustCompile(
 	`^[^.\s]+(?:\.[^.\s]+)*\.sql(?:-[a-z0-9-]+)?\.goog$`,
 )
 
+type verifyPeerCertOptions struct {
+	serverName      string
+	connName        instance.ConnName
+	roots           *x509.CertPool
+	allowedDNSNames []string
+	isCAS           bool
+	dbVersion       string
+	onCNFallback    func(domainName, instanceName string)
+}
+
 // verifyPeerCertificateFunc creates a VerifyPeerCertificate function with the
 // custom ClientProtocolTLS verification logic to gracefully and securely handle deviations
 // from standard ClientProtocolTLS hostname verification in existing Cloud SQL instance
@@ -95,18 +105,13 @@ var googleManagedCloudSQLDNSPattern = regexp.MustCompile(
 // server certificate. The client should fall back to validating the hostname
 // using the instance name in the Subject.CN field.
 func verifyPeerCertificateFunc(
-	serverName string,
-	cn instance.ConnName,
-	roots *x509.CertPool,
-	allowedDNSNames []string,
-	isCAS bool,
-	dbVersion string,
-	onCNFallback func(domainName, instanceName string),
+	opts verifyPeerCertOptions,
 ) func(certs [][]byte, chain [][]*x509.Certificate) error {
+	cn := opts.connName
 	instanceName := fmt.Sprintf("%s:%s:%s", cn.Project(), cn.Region(), cn.Name())
 	notifyCNFallback := func(domainName string) {
-		if onCNFallback != nil {
-			onCNFallback(domainName, instanceName)
+		if opts.onCNFallback != nil {
+			opts.onCNFallback(domainName, instanceName)
 			return
 		}
 		slog.Warn(FormatCNFallbackWarning(domainName, instanceName))
@@ -133,7 +138,7 @@ func verifyPeerCertificateFunc(
 
 		// Verify the validity of the certificate chain
 		_, err = serverCert.Verify(x509.VerifyOptions{
-			Roots: roots,
+			Roots: opts.roots,
 		})
 		if err != nil {
 			err = &tls.CertificateVerificationError{
@@ -152,13 +157,13 @@ func verifyPeerCertificateFunc(
 		// write-endpoint CNAME DNS poisoning against legacy internal-CA
 		// instances.
 		requireStrictSAN := false
-		effectiveServerName := serverName
+		effectiveServerName := opts.serverName
 		if cn.HasDomainName() {
-			authorized := isAllowedDNSName(cn.DomainName(), allowedDNSNames)
+			authorized := IsAllowedDNSName(cn.DomainName(), opts.allowedDNSNames)
 			tempSQLServerException := !authorized &&
-				isTemporarySQLServerGlobalPrimaryException(cn.DomainName(), dbVersion, allowedDNSNames, serverName, isCAS)
+				isTemporarySQLServerGlobalPrimaryException(cn.DomainName(), opts.dbVersion, opts.allowedDNSNames, opts.serverName, opts.isCAS)
 			if !authorized && !tempSQLServerException {
-				if isCAS || isGoogleManagedCloudSQLDomain(cn.DomainName()) {
+				if opts.isCAS || isGoogleManagedCloudSQLDomain(cn.DomainName()) {
 					return &tls.CertificateVerificationError{
 						UnverifiedCertificates: certs,
 						Err: fmt.Errorf(
@@ -186,7 +191,7 @@ func verifyPeerCertificateFunc(
 		var serverNameErr error
 
 		if effectiveServerName == "" {
-			if isCAS {
+			if opts.isCAS {
 				return &tls.CertificateVerificationError{
 					UnverifiedCertificates: certs,
 					Err: fmt.Errorf(
@@ -217,7 +222,7 @@ func verifyPeerCertificateFunc(
 		}
 
 		if serverNameErr != nil {
-			if requireStrictSAN || isCAS {
+			if requireStrictSAN || opts.isCAS {
 				return &tls.CertificateVerificationError{
 					UnverifiedCertificates: certs,
 					Err:                    serverNameErr,
@@ -259,30 +264,18 @@ func FormatCNFallbackWarning(domainName, instanceName string) string {
 // NormalizeDNSName removes at most one trailing dot and lowercases name for
 // case-insensitive DNS name comparison.
 func NormalizeDNSName(name string) string {
-	return normalizeDNSName(name)
-}
-
-// normalizeDNSName removes at most one trailing dot and lowercases name for
-// case-insensitive DNS name comparison.
-func normalizeDNSName(name string) string {
 	return strings.ToLower(strings.TrimSuffix(name, "."))
 }
 
 // IsAllowedDNSName reports whether name matches one of the authoritative DNS
 // names returned by the Cloud SQL Admin API for the target instance.
 func IsAllowedDNSName(name string, allowed []string) bool {
-	return isAllowedDNSName(name, allowed)
-}
-
-// isAllowedDNSName reports whether name matches one of the authoritative DNS
-// names returned by the Cloud SQL Admin API for the target instance.
-func isAllowedDNSName(name string, allowed []string) bool {
-	normName := normalizeDNSName(name)
+	normName := NormalizeDNSName(name)
 	if normName == "" {
 		return false
 	}
 	for _, a := range allowed {
-		if normAllowed := normalizeDNSName(a); normAllowed != "" && normAllowed == normName {
+		if normAllowed := NormalizeDNSName(a); normAllowed != "" && normAllowed == normName {
 			return true
 		}
 	}
@@ -341,7 +334,7 @@ func isTemporarySQLServerGlobalPrimaryException(
 // isGoogleManagedCloudSQLDomain reports whether name is under a Google-managed
 // Cloud SQL DNS suffix (*.sql.goog, *.sql-psa.goog, *.sql-psc.goog, etc.).
 func isGoogleManagedCloudSQLDomain(name string) bool {
-	normName := normalizeDNSName(name)
+	normName := NormalizeDNSName(name)
 	if normName == "" {
 		return false
 	}

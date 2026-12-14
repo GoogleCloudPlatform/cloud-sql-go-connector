@@ -387,7 +387,7 @@ func (c ConnectionInfo) TLSConfigWithFallbackWarning(onCNFallback func(domainNam
 		// authorized by the instance's Admin API metadata before using it as the
 		// TLS ServerName / SAN target.
 		serverName = c.ConnectionName.DomainName()
-		if isAllowedDNSName(serverName, allowedDNSNames) ||
+		if IsAllowedDNSName(serverName, allowedDNSNames) ||
 			isTemporarySQLServerGlobalPrimaryException(serverName, c.DBVersion, allowedDNSNames, c.DNSName, isCAS) {
 			sniServerName = serverName
 		}
@@ -407,8 +407,16 @@ func (c ConnectionInfo) TLSConfigWithFallbackWarning(onCNFallback func(domainNam
 		// verification defined in verifyPeerCertificateFunc(). This allows the
 		// connector to gracefully and securely handle deviations from standard TLS
 		// hostname validation in some existing Cloud SQL certificates.
-		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: verifyPeerCertificateFunc(serverName, c.ConnectionName, pool, allowedDNSNames, isCAS, c.DBVersion, onCNFallback),
+		InsecureSkipVerify: true,
+		VerifyPeerCertificate: verifyPeerCertificateFunc(verifyPeerCertOptions{
+			serverName:      serverName,
+			connName:        c.ConnectionName,
+			roots:           pool,
+			allowedDNSNames: allowedDNSNames,
+			isCAS:           isCAS,
+			dbVersion:       c.DBVersion,
+			onCNFallback:    onCNFallback,
+		}),
 	}
 }
 
