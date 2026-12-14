@@ -28,6 +28,7 @@ import (
 	mathrand "math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -453,13 +454,20 @@ func NewDialer(ctx context.Context, opts ...Option) (*Dialer, error) {
 	// client earlier would silently fall back to Application Default
 	// Credentials regardless of the options the caller passed.
 	var mClient *monitoring.MetricClient
-	if cfg.enableBuiltInMetrics && !cfg.builtInMetricsSet && cfg.getClientUniverseDomain() != defaultUniverseDomain {
+	if cfg.enableBuiltInMetrics && !cfg.builtInMetricsSet {
 		// The on-by-default behaviour is for the default universe, where
 		// the cloudsql.googleapis.com metric descriptors exist. Elsewhere
-		// (Trusted Partner Cloud etc.) the export would most likely be
+		// (Trusted Partner Cloud, private/custom Admin API endpoints, etc.)
+		// exporting to monitoring.googleapis.com could leak tokens or be
 		// rejected, so require an explicit opt-in there.
-		cfg.logger.Debugf(ctx, "built-in metrics are off by default in universe %q; pass WithBuiltInMetrics(true) to enable them", cfg.getClientUniverseDomain())
-		cfg.enableBuiltInMetrics = false
+		switch {
+		case cfg.getClientUniverseDomain() != defaultUniverseDomain:
+			cfg.logger.Debugf(ctx, "built-in metrics are off by default in universe %q; pass WithBuiltInMetrics(true) to enable them", cfg.getClientUniverseDomain())
+			cfg.enableBuiltInMetrics = false
+		case cfg.setAdminAPIEndpoint && !isDefaultUniverseEndpoint(cfg.adminAPIEndpoint):
+			cfg.logger.Debugf(ctx, "built-in metrics are off by default for custom admin API endpoint %q; pass WithBuiltInMetrics(true) to enable them", cfg.adminAPIEndpoint)
+			cfg.enableBuiltInMetrics = false
+		}
 	}
 	if cfg.enableBuiltInMetrics {
 		mClient, err = newMetricClient(ctx, cfg, tp)
@@ -1746,4 +1754,22 @@ func cooldownBackoff(base time.Duration, attempt int) time.Duration {
 	const multi = 1.618
 	exp := float64(attempt-1) + mathrand.Float64()
 	return time.Duration(float64(base) * math.Pow(multi, exp))
+}
+
+// isDefaultUniverseEndpoint reports whether rawURL targets the default
+// googleapis.com universe (either googleapis.com itself or a subdomain).
+func isDefaultUniverseEndpoint(rawURL string) bool {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return false
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return host == defaultUniverseDomain || strings.HasSuffix(host, "."+defaultUniverseDomain)
 }

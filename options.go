@@ -78,6 +78,7 @@ type dialerConfig struct {
 	// metric label. It is validated by WithComputePlatform.
 	computePlatform                 string
 	setAdminAPIEndpoint             bool
+	adminAPIEndpoint                string
 	setCredentials                  bool
 	setCredentialsJSON              bool
 	setHTTPClient                   bool
@@ -425,6 +426,7 @@ func WithAdminAPIEndpoint(url string) Option {
 	return func(d *dialerConfig) {
 		d.sqladminOpts = append(d.sqladminOpts, apiopt.WithEndpoint(url))
 		d.setAdminAPIEndpoint = true
+		d.adminAPIEndpoint = url
 	}
 }
 
