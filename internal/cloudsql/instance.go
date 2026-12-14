@@ -388,7 +388,7 @@ func (c ConnectionInfo) TLSConfigWithFallbackWarning(onCNFallback func(domainNam
 		// TLS ServerName / SAN target.
 		serverName = c.ConnectionName.DomainName()
 		if isAllowedDNSName(serverName, allowedDNSNames) ||
-			isTemporarySQLServerGlobalPrimaryException(serverName, c.DBVersion) {
+			isTemporarySQLServerGlobalPrimaryException(serverName, c.DBVersion, allowedDNSNames, c.DNSName, isCAS) {
 			sniServerName = serverName
 		}
 	} else {

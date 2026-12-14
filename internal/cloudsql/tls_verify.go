@@ -29,7 +29,13 @@ import (
 // TODO: Remove this temporary pattern once ConnectSettings.dnsNames
 // includes SQL Server Enterprise Plus globalPrimaryDnsName in production.
 var sqlServerGlobalPrimaryDNSPattern = regexp.MustCompile(
-	`^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.global\.sql-psa(?:-autopush)?\.goog$`,
+	`^primary\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.global\.sql-psa(?:-autopush)?\.goog$`,
+)
+
+// regionalGoogleManagedDNSPattern matches regional Google-managed Cloud SQL DNS
+// names (including -autopush suffixes) and captures the project label and region.
+var regionalGoogleManagedDNSPattern = regexp.MustCompile(
+	`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.sql(?:-psa|-psc)?(?:-autopush)?\.goog$`,
 )
 
 // googleManagedCloudSQLDNSPattern matches Google-managed Cloud SQL DNS suffixes
@@ -63,9 +69,9 @@ var googleManagedCloudSQLDNSPattern = regexp.MustCompile(
 //     authorized domain name in the connector configuration OR the DNS Name from
 //     the instance metadata.
 //
-//  4. If the SubjectAlternativeName does not match, and if the server cert
-//     Subject.CN field is not empty, check that the Subject.CN field contains
-//     the instance name.
+//  4. If the SubjectAlternativeName does not match, and the certificate is not
+//     CAS-managed (and strict SAN matching is not required), check that the
+//     Subject.CN field is not empty and contains the instance name.
 //
 //     Reject the certificate if both the SAN check and CN checks fail.
 //
@@ -146,10 +152,11 @@ func verifyPeerCertificateFunc(
 		// write-endpoint CNAME DNS poisoning against legacy internal-CA
 		// instances.
 		requireStrictSAN := false
+		effectiveServerName := serverName
 		if cn.HasDomainName() {
 			authorized := isAllowedDNSName(cn.DomainName(), allowedDNSNames)
 			tempSQLServerException := !authorized &&
-				isTemporarySQLServerGlobalPrimaryException(cn.DomainName(), dbVersion)
+				isTemporarySQLServerGlobalPrimaryException(cn.DomainName(), dbVersion, allowedDNSNames, serverName, isCAS)
 			if !authorized && !tempSQLServerException {
 				if isCAS || isGoogleManagedCloudSQLDomain(cn.DomainName()) {
 					return &tls.CertificateVerificationError{
@@ -173,12 +180,21 @@ func verifyPeerCertificateFunc(
 				return nil
 			}
 			requireStrictSAN = tempSQLServerException
-			serverName = cn.DomainName()
+			effectiveServerName = cn.DomainName()
 		}
 
 		var serverNameErr error
 
-		if serverName == "" {
+		if effectiveServerName == "" {
+			if isCAS {
+				return &tls.CertificateVerificationError{
+					UnverifiedCertificates: certs,
+					Err: fmt.Errorf(
+						"instance %q has no DNS name in metadata for CAS certificate verification",
+						cn.String(),
+					),
+				}
+			}
 			// The instance has no DNS name.
 			// Verify only the CN
 			return verifyCn(cn, serverCert)
@@ -186,11 +202,11 @@ func verifyPeerCertificateFunc(
 
 		// The instance has an authoritative DNS name.
 		// Check without trailing dot first.
-		trimmedServerName := strings.TrimSuffix(serverName, ".")
+		trimmedServerName := strings.TrimSuffix(effectiveServerName, ".")
 		if trimmedServerName == "" {
 			return &tls.CertificateVerificationError{
 				UnverifiedCertificates: certs,
-				Err:                    fmt.Errorf("server DNS name %q is invalid", serverName),
+				Err:                    fmt.Errorf("server DNS name %q is invalid", effectiveServerName),
 			}
 		}
 		serverNameErr = serverCert.VerifyHostname(trimmedServerName)
@@ -201,7 +217,7 @@ func verifyPeerCertificateFunc(
 		}
 
 		if serverNameErr != nil {
-			if requireStrictSAN {
+			if requireStrictSAN || isCAS {
 				return &tls.CertificateVerificationError{
 					UnverifiedCertificates: certs,
 					Err:                    serverNameErr,
@@ -275,16 +291,51 @@ func isAllowedDNSName(name string, allowed []string) bool {
 
 // isTemporarySQLServerGlobalPrimaryException reports whether a configured
 // domain name matches the SQL Server Enterprise Plus PSA globalPrimaryDnsName
-// format for a SQL Server instance.
+// format for a SQL Server instance in the same project.
+//
+// When regional Google-managed DNS names are present in metadata, label 3 of
+// domainName must match label 2 of at least one regional name. When none are
+// present, the exception is rejected for CAS-managed certificates and allowed
+// for legacy internal-CA instances (where strict SAN matching still applies).
 //
 // TODO: Remove this temporary exception once ConnectSettings.dnsNames
 // includes globalPrimaryDnsName for SQL Server Enterprise Plus instances in prod.
-func isTemporarySQLServerGlobalPrimaryException(domainName, dbVersion string) bool {
+func isTemporarySQLServerGlobalPrimaryException(
+	domainName, dbVersion string,
+	allowedDNSNames []string,
+	serverName string,
+	isCAS bool,
+) bool {
 	if !strings.HasPrefix(strings.ToUpper(dbVersion), "SQLSERVER") {
 		return false
 	}
-	normName := normalizeDNSName(domainName)
-	return sqlServerGlobalPrimaryDNSPattern.MatchString(normName)
+	matches := sqlServerGlobalPrimaryDNSPattern.FindStringSubmatch(NormalizeDNSName(domainName))
+	if matches == nil {
+		return false
+	}
+	projectLabel := matches[1]
+
+	hasRegionalDNS := false
+	matchesProject := func(candidate string) bool {
+		rm := regionalGoogleManagedDNSPattern.FindStringSubmatch(NormalizeDNSName(candidate))
+		if rm == nil || rm[2] == "global" {
+			return false
+		}
+		hasRegionalDNS = true
+		return rm[1] == projectLabel
+	}
+	for _, name := range allowedDNSNames {
+		if matchesProject(name) {
+			return true
+		}
+	}
+	if serverName != "" && matchesProject(serverName) {
+		return true
+	}
+	if hasRegionalDNS {
+		return false
+	}
+	return !isCAS
 }
 
 // isGoogleManagedCloudSQLDomain reports whether name is under a Google-managed

@@ -32,12 +32,14 @@ func TestVerifyCertificate(t *testing.T) {
 		cn         string // cert CN
 		san        string // cert SAN
 		valid      bool   // wants validation to succeed
+		rejectCAS  bool   // wants CAS validation to fail (no CN fallback)
 	}{
 		{
-			desc:  "cn match",
-			icn:   "myProject:myRegion:myInstance",
-			cn:    "myProject:myInstance",
-			valid: true,
+			desc:      "cn match",
+			icn:       "myProject:myRegion:myInstance",
+			cn:        "myProject:myInstance",
+			valid:     true,
+			rejectCAS: true,
 		},
 		{
 			desc:  "cn no match",
@@ -87,6 +89,7 @@ func TestVerifyCertificate(t *testing.T) {
 			san:        "other.example.com",
 			cn:         "myProject:myInstance",
 			valid:      true,
+			rejectCAS:  true,
 		},
 		{
 			desc:       "san empty match fallback to cn",
@@ -94,6 +97,7 @@ func TestVerifyCertificate(t *testing.T) {
 			icn:        "myProject:myRegion:myInstance",
 			cn:         "myProject:myInstance",
 			valid:      true,
+			rejectCAS:  true,
 		},
 		{
 			desc:       "san no match fallback to cn and fail",
@@ -138,10 +142,11 @@ func TestVerifyCertificate(t *testing.T) {
 				verifyFunc := verifyPeerCertificateFunc(tc.serverName, icn, roots, nil, useCAS == "cas", "", nil)
 				err := verifyFunc(serverChainRaw, nil)
 
-				if err != nil && tc.valid {
+				wantValid := tc.valid && !(useCAS == "cas" && tc.rejectCAS)
+				if err != nil && wantValid {
 					t.Fatalf("want no error, got %v", err)
 				}
-				if err == nil && !tc.valid {
+				if err == nil && !wantValid {
 					t.Fatal("want error, got no error")
 				}
 
@@ -154,6 +159,7 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 	tcs := []struct {
 		desc            string
 		domainName      string
+		serverName      string
 		allowedDNSNames []string
 		dbVersion       string
 		icn             string
@@ -267,8 +273,80 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 			valid:           false,
 		},
 		{
-			desc:            "SQL Server temporary exception allows globalPrimaryDnsName with empty dnsNames under CAS",
+			desc:            "SQL Server temporary exception allows globalPrimaryDnsName with matching project label under CAS",
 			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+			allowedDNSNames: []string{"inst.3dsahufqb8jg4.us-central1.sql-psa.goog"},
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+			isCAS:           true,
+			valid:           true,
+		},
+		{
+			desc:            "SQL Server temporary exception allows autopush globalPrimaryDnsName with matching project label case-insensitively",
+			domainName:      "PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.",
+			allowedDNSNames: []string{"inst.3dsahufqb8jg4.us-central1.sql-psa-autopush.goog."},
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa-autopush.goog.",
+			isCAS:           true,
+			valid:           true,
+		},
+		{
+			desc:            "SQL Server temporary exception rejects mismatched project label under CAS",
+			domainName:      "primary.123456789.project-a.global.sql-psa.goog",
+			allowedDNSNames: []string{"inst.project-b.us-central1.sql-psa.goog"},
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			san:             "primary.123456789.project-a.global.sql-psa.goog.",
+			isCAS:           true,
+			valid:           false,
+		},
+		{
+			desc:            "SQL Server temporary exception rejects mismatched project label under legacy internal CA",
+			domainName:      "primary.123456789.project-a.global.sql-psa.goog",
+			allowedDNSNames: []string{"inst.project-b.us-central1.sql-psa.goog"},
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			cn:              "myProject:myInstance",
+			san:             "primary.123456789.project-a.global.sql-psa.goog.",
+			isCAS:           false,
+			valid:           false,
+		},
+		{
+			desc:            "SQL Server temporary exception rejects empty allowedDNSNames under CAS",
+			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+			allowedDNSNames: nil,
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+			isCAS:           true,
+			valid:           false,
+		},
+		{
+			desc:            "SQL Server temporary exception allows empty allowedDNSNames under legacy internal CA with matching SAN",
+			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+			allowedDNSNames: nil,
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+			isCAS:           false,
+			valid:           true,
+		},
+		{
+			desc:            "SQL Server temporary exception rejects global-only allowedDNSNames under CAS",
+			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+			allowedDNSNames: []string{"cluster1.3dsahufqb8jg4.global.sql-psc.goog"},
+			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
+			icn:             "myProject:myRegion:myInstance",
+			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
+			isCAS:           true,
+			valid:           false,
+		},
+		{
+			desc:            "SQL Server temporary exception matches regional DNS name from serverName under CAS",
+			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
+			serverName:      "inst.3dsahufqb8jg4.us-central1.sql.goog",
 			allowedDNSNames: nil,
 			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
 			icn:             "myProject:myRegion:myInstance",
@@ -277,19 +355,9 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 			valid:           true,
 		},
 		{
-			desc:            "SQL Server temporary exception allows autopush globalPrimaryDnsName case-insensitively with trailing dot",
-			domainName:      "PRIMARY.123456789.3DSAHUFQB8JG4.GLOBAL.SQL-PSA-AUTOPUSH.GOOG.",
-			allowedDNSNames: nil,
-			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
-			icn:             "myProject:myRegion:myInstance",
-			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa-autopush.goog.",
-			isCAS:           true,
-			valid:           true,
-		},
-		{
 			desc:            "SQL Server temporary exception still rejects mismatched server cert SAN",
 			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
-			allowedDNSNames: nil,
+			allowedDNSNames: []string{"inst.3dsahufqb8jg4.us-central1.sql-psa.goog"},
 			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
 			icn:             "myProject:myRegion:myInstance",
 			san:             "primary.999999999.3dsahufqb8jg4.global.sql-psa.goog.",
@@ -309,7 +377,7 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 		{
 			desc:            "Postgres instance does not get SQL Server globalPrimaryDnsName exception",
 			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
-			allowedDNSNames: nil,
+			allowedDNSNames: []string{"inst.3dsahufqb8jg4.us-central1.sql-psa.goog"},
 			dbVersion:       "POSTGRES_15",
 			icn:             "myProject:myRegion:myInstance",
 			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
@@ -319,7 +387,7 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 		{
 			desc:            "MySQL instance does not get SQL Server globalPrimaryDnsName exception",
 			domainName:      "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
-			allowedDNSNames: nil,
+			allowedDNSNames: []string{"inst.3dsahufqb8jg4.us-central1.sql-psa.goog"},
 			dbVersion:       "MYSQL_8_0",
 			icn:             "myProject:myRegion:myInstance",
 			san:             "primary.123456789.3dsahufqb8jg4.global.sql-psa.goog.",
@@ -329,7 +397,7 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 		{
 			desc:            "SQL Server subdomain spoof of globalPrimaryDnsName rejected under CAS",
 			domainName:      "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
-			allowedDNSNames: nil,
+			allowedDNSNames: []string{"inst.3dsahufqb8jg4.us-central1.sql-psa.goog"},
 			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
 			icn:             "myProject:myRegion:myInstance",
 			san:             "evil.primary.123456789.3dsahufqb8jg4.global.sql-psa.goog",
@@ -365,6 +433,16 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 			san:             "uid.myRegion.sql.goog",
 			isCAS:           false,
 			valid:           true,
+		},
+		{
+			desc:            "authorized domain name with mismatched SAN rejected under CAS despite matching CN",
+			domainName:      "db.example.com",
+			allowedDNSNames: []string{"db.example.com"},
+			icn:             "myProject:myRegion:myInstance",
+			cn:              "myProject:myInstance",
+			san:             "other.example.com",
+			isCAS:           true,
+			valid:           false,
 		},
 		{
 			desc:            "SQL Server temporary exception under legacy internal CA rejects CN fallback when server cert lacks globalPrimaryDnsName SAN",
@@ -409,7 +487,11 @@ func TestVerifyCertificateWithDomainNameAuthorization(t *testing.T) {
 				roots.AddCert(serverChain[i])
 			}
 
-			verifyFunc := verifyPeerCertificateFunc(tc.domainName, icn, roots, tc.allowedDNSNames, tc.isCAS, tc.dbVersion, nil)
+			serverName := tc.serverName
+			if serverName == "" {
+				serverName = tc.domainName
+			}
+			verifyFunc := verifyPeerCertificateFunc(serverName, icn, roots, tc.allowedDNSNames, tc.isCAS, tc.dbVersion, nil)
 			err = verifyFunc(serverChainRaw, nil)
 
 			if err != nil && tc.valid {
@@ -509,11 +591,23 @@ func TestVerifyCertificateCNFallbackWarning(t *testing.T) {
 			wantWarn:        false,
 		},
 		{
+			desc:            "authorized DNS domain missing from cert SAN on CAS instance fails without warning",
+			icn:             "myProject:myRegion:myInstance",
+			domainName:      "inst.project-a.us-central1.sql-psa.goog",
+			serverName:      "inst.project-a.us-central1.sql-psa.goog",
+			allowedDNSNames: []string{"inst.project-a.us-central1.sql-psa.goog"},
+			isCAS:           true,
+			cn:              "myProject:myInstance",
+			san:             "",
+			wantValid:       false,
+			wantWarn:        false,
+		},
+		{
 			desc:            "temporary SQL Server global primary missing SAN fails without warning",
 			icn:             "myProject:myRegion:myInstance",
 			domainName:      "primary.grp.proj.global.sql-psa.goog",
 			serverName:      "primary.grp.proj.global.sql-psa.goog",
-			allowedDNSNames: []string{"inst.us-central1.sql.goog"},
+			allowedDNSNames: []string{"inst.proj.us-central1.sql-psa.goog"},
 			isCAS:           false,
 			dbVersion:       "SQLSERVER_2022_ENTERPRISE",
 			cn:              "myProject:myInstance",
