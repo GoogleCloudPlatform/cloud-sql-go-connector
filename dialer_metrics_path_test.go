@@ -949,3 +949,97 @@ func TestApplicationNameDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDefaultUniverseEndpoint(t *testing.T) {
+	tcs := []struct {
+		endpoint string
+		want     bool
+	}{
+		{endpoint: "https://sqladmin.googleapis.com/", want: true},
+		{endpoint: "https://sqladmin.googleapis.com:443/", want: true},
+		{endpoint: "https://us-central1-sqladmin.googleapis.com", want: true},
+		{endpoint: "https://googleapis.com", want: true},
+		{endpoint: "https://SQLADMIN.GOOGLEAPIS.COM./", want: true},
+		{endpoint: "sqladmin.googleapis.com:443", want: true},
+		{endpoint: "https://sqladmin.apis-tpclp.goog/", want: false},
+		{endpoint: "https://evil-googleapis.com/", want: false},
+		{endpoint: "http://127.0.0.1:8080", want: false},
+		{endpoint: "https://private.internal:8443/", want: false},
+		{endpoint: "", want: false},
+	}
+	for _, tc := range tcs {
+		if got := isDefaultUniverseEndpoint(tc.endpoint); got != tc.want {
+			t.Errorf("isDefaultUniverseEndpoint(%q) = %v, want %v", tc.endpoint, got, tc.want)
+		}
+	}
+}
+
+func TestBuiltInMetricsCustomAdminEndpoint(t *testing.T) {
+	old := builtInMetricsDefault
+	builtInMetricsDefault = true
+	t.Cleanup(func() { builtInMetricsDefault = old })
+
+	tcs := []struct {
+		desc            string
+		opts            []Option
+		wantMetricsFlag bool
+	}{
+		{
+			desc:            "disabled by default on sovereign custom endpoint",
+			opts:            []Option{WithAdminAPIEndpoint("https://sqladmin.apis-tpclp.goog/")},
+			wantMetricsFlag: false,
+		},
+		{
+			desc:            "disabled by default on loopback custom endpoint",
+			opts:            []Option{WithAdminAPIEndpoint("http://127.0.0.1:18080")},
+			wantMetricsFlag: false,
+		},
+		{
+			desc:            "disabled by default on spoofed googleapis suffix",
+			opts:            []Option{WithAdminAPIEndpoint("https://not-googleapis.com/")},
+			wantMetricsFlag: false,
+		},
+		{
+			desc:            "enabled by default on googleapis.com custom endpoint",
+			opts:            []Option{WithAdminAPIEndpoint("https://sqladmin.googleapis.com/")},
+			wantMetricsFlag: true,
+		},
+		{
+			desc:            "enabled by default on regional googleapis.com endpoint",
+			opts:            []Option{WithAdminAPIEndpoint("https://us-central1-sqladmin.googleapis.com/")},
+			wantMetricsFlag: true,
+		},
+		{
+			desc: "explicit WithBuiltInMetrics(true) overrides custom endpoint default",
+			opts: []Option{
+				WithAdminAPIEndpoint("https://sqladmin.apis-tpclp.goog/"),
+				WithBuiltInMetrics(true),
+			},
+			wantMetricsFlag: true,
+		},
+		{
+			desc: "explicit WithBuiltInMetrics(false) disables metrics on googleapis.com endpoint",
+			opts: []Option{
+				WithAdminAPIEndpoint("https://sqladmin.googleapis.com/"),
+				WithBuiltInMetrics(false),
+			},
+			wantMetricsFlag: false,
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			opts := append([]Option{WithTokenSource(mock.EmptyTokenSource{})}, tc.opts...)
+			d, err := NewDialer(context.Background(), opts...)
+			if err != nil {
+				t.Fatalf("NewDialer: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+			if d.enableBuiltInMetrics != tc.wantMetricsFlag {
+				t.Fatalf("enableBuiltInMetrics = %v, want %v", d.enableBuiltInMetrics, tc.wantMetricsFlag)
+			}
+			if !tc.wantMetricsFlag && d.mClient != nil {
+				t.Fatalf("expected nil metric client when built-in metrics are disabled")
+			}
+		})
+	}
+}
