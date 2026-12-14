@@ -8,7 +8,7 @@ require (
 )
 
 require (
-	cloud.google.com/go/auth v0.24.6 // indirect
+	cloud.google.com/go/auth v0.24.7 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
 	cloud.google.com/go/monitoring v1.32.1 // indirect
@@ -45,9 +45,9 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/api v0.318.0 // indirect
-	google.golang.org/genproto v0.0.0-20261202194610-22e8acf14972 // indirect
-	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb // indirect
+	google.golang.org/genproto v0.0.0-20261214173527-5f09e1c32006 // indirect
+	google.golang.org/genproto/googleapis/api v0.0.0-20261214173527-5f09e1c32006 // indirect
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
 	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
