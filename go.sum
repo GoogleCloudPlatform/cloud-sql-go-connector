@@ -12,8 +12,8 @@ cloud.google.com/go/longrunning v1.5.0 h1:aGonu6LHQl38DyozLs2jxGieI4Ixk+7GTnmHVc
 cloud.google.com/go/longrunning v1.5.0/go.mod h1:vjM1U85ZQuTv8lJoUBSA44HLWvM6BBFeaSJYGFF1Q00=
 cloud.google.com/go/monitoring v1.32.1 h1:DzNqsbCCyMJ+Oq+McBHaR5qqqxCvdNCIgfJug/YM0Ys=
 cloud.google.com/go/monitoring v1.32.1/go.mod h1:JkJhVXtTcGh6KQuvProJ9olvu2p37Ay29CinCDFKHHg=
-cloud.google.com/go/sql v0.7.0 h1:r/Kvhb5kLzuPPFiDk0jCqP4mNA0dzDsYuO07fb15Wj8=
-cloud.google.com/go/sql v0.7.0/go.mod h1:EutQaK1nULpt93BwdQHsle7sFwQqI8TiZ+wPaUs7yb4=
+cloud.google.com/go/sql v0.8.0 h1:7o4IHdmutuJ0t7+7JLAxtw7v6idQfCkhaUHW2K9zl8g=
+cloud.google.com/go/sql v0.8.0/go.mod h1:6PCOYjFN4Fzod6BSJt1hZR92TaZcUo/d1kg188BeX80=
 cloud.google.com/go/trace v1.16.0 h1:GmQovzFc5F0CNfl0VLgL64aoTtu7xsM0YajW2GlG9+E=
 cloud.google.com/go/trace v1.16.0/go.mod h1:r+bdAn16dKLSV1G2D5v3e58IlQlizfxWrUfjx7kM7X0=
 filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
