@@ -508,3 +508,96 @@ func TestDNSInstanceNameResolver_PrefersCNAMEOverTXT(t *testing.T) {
 		t.Fatalf("expected 0 LookupTXT queries when CNAME exists, got %v", fr.txtQueries)
 	}
 }
+
+func TestDNSInstanceNameResolver_LookupCNAMEEdgeCases(t *testing.T) {
+	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", "db.example.com")
+	equalStrings := func(got, want []string) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	tcs := []struct {
+		desc         string
+		cnameEntries map[string]string
+		txtEntries   map[string]string
+		wantCname    []string
+		wantTxt      []string
+	}{
+		{
+			desc: "dotless TXT-only domain ignores search-domain suffix match",
+			cnameEntries: map[string]string{
+				"db.example.com": "db.example.com.corp.internal.",
+			},
+			txtEntries: map[string]string{
+				"db.example.com": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "db.example.com."},
+			wantTxt:   []string{"db.example.com"},
+		},
+		{
+			desc: "dotless domain follows real CNAME returned by absolute lookup",
+			cnameEntries: map[string]string{
+				"db.example.com":  "db.example.com.corp.internal.",
+				"db.example.com.": "target.example.net.",
+			},
+			txtEntries: map[string]string{
+				"target.example.net.": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "db.example.com.", "target.example.net."},
+			wantTxt:   []string{"target.example.net."},
+		},
+		{
+			desc: "dotless domain follows real CNAME sharing domain prefix",
+			cnameEntries: map[string]string{
+				"db.example.com":  "db.example.com.other.example.net.",
+				"db.example.com.": "db.example.com.other.example.net.",
+			},
+			txtEntries: map[string]string{
+				"db.example.com.other.example.net.": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "db.example.com.", "db.example.com.other.example.net."},
+			wantTxt:   []string{"db.example.com.other.example.net."},
+		},
+		{
+			desc: "mixed-case CNAME target is lowercased while preserving trailing dot",
+			cnameEntries: map[string]string{
+				"db.example.com": "Target.Example.NET.",
+			},
+			txtEntries: map[string]string{
+				"target.example.net.": "my-project:my-region:my-instance",
+			},
+			wantCname: []string{"db.example.com", "target.example.net."},
+			wantTxt:   []string{"target.example.net."},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.desc, func(t *testing.T) {
+			fr := &fakeResolver{
+				cnameEntries: tc.cnameEntries,
+				txtEntries:   tc.txtEntries,
+			}
+			r := dnsInstanceConnectionNameResolver{dnsResolver: fr}
+			got, err := r.Resolve(context.Background(), "db.example.com")
+			if err != nil {
+				t.Fatalf("Resolve failed: %v", err)
+			}
+			if got != want {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+			if !equalStrings(fr.cnameQueries, tc.wantCname) {
+				t.Fatalf("LookupCNAME queries = %v, want %v", fr.cnameQueries, tc.wantCname)
+			}
+			if !equalStrings(fr.txtQueries, tc.wantTxt) {
+				t.Fatalf("LookupTXT queries = %v, want %v", fr.txtQueries, tc.wantTxt)
+			}
+		})
+	}
+}

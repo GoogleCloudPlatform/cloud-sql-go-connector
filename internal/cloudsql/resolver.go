@@ -113,7 +113,23 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 		// use configured search domains.
 		cnameVal, cnameErr := r.dnsResolver.LookupCNAME(ctx, current)
 		if cnameErr == nil {
-			if !strings.EqualFold(strings.TrimSuffix(cnameVal, "."), strings.TrimSuffix(current, ".")) {
+			normCname := NormalizeDNSName(cnameVal)
+			normCurrent := NormalizeDNSName(current)
+			if !strings.HasSuffix(current, ".") && strings.HasPrefix(normCname, normCurrent+".") {
+				// LookupCNAME walks search domains for relative names and returns
+				// matching A/AAAA owner names as canonical names; re-query as an
+				// absolute FQDN so a search-domain match does not divert a
+				// TXT-only lookup.
+				absCname, absErr := r.dnsResolver.LookupCNAME(ctx, current+".")
+				if absErr == nil {
+					cnameVal = absCname
+					normCname = NormalizeDNSName(cnameVal)
+				} else {
+					cnameErr = absErr
+				}
+			}
+			if cnameErr == nil && normCname != normCurrent {
+				cnameVal = strings.ToLower(cnameVal)
 				if !instance.IsValidDomain(cnameVal) {
 					return instance.ConnName{}, fmt.Errorf("invalid format for CNAME record for %q, lookup of %q", icn, current)
 				}
