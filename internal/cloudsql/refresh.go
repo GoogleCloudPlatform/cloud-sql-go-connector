@@ -235,10 +235,8 @@ func FetchAuthoritativeDNSNames(
 
 // collectAuthoritativeDNSNames collects all authoritative DNS names returned by
 // the Cloud SQL Admin API ConnectSettings response: dnsNames, legacy dnsName,
-// and non-Google-managed customSubjectAlternativeNames. Any custom SAN matching
-// a Google-managed Cloud SQL suffix (*.sql*.goog) is ignored as defense-in-depth
-// against a rogue BYOCA instance spoofing a victim's write endpoint or instance
-// DNS name.
+// and non-Google-managed customSubjectAlternativeNames. Custom SANs matching a
+// Google-managed Cloud SQL suffix (*.sql*.goog) are ignored.
 func collectAuthoritativeDNSNames(db *sqladmin.ConnectSettings) []string {
 	seen := make(map[string]struct{})
 	var names []string

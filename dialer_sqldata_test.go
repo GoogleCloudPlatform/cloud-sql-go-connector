@@ -1443,21 +1443,21 @@ func TestDialerWithSqlData_DomainVerification(t *testing.T) {
 			caMode     string
 		}{
 			{
-				name:    "poisoned write endpoint over SQLData",
-				domain:  "write.victim.global.sql-psc.goog",
+				name:    "unlisted write endpoint over SQLData",
+				domain:  "write.project-b.global.sql-psc.goog",
 				dialOpt: WithSQLData(),
 				caMode:  "GOOGLE_MANAGED_INTERNAL_CA",
 			},
 			{
-				name:       "spoofed Google-managed custom SAN over ConnectTunnel",
-				domain:     "write.victim.global.sql-psc.goog",
+				name:       "Google-managed custom SAN over ConnectTunnel",
+				domain:     "write.project-b.global.sql-psc.goog",
 				dialOpt:    WithConnectTunnel(),
-				customSANs: []string{"write.victim.global.sql-psc.goog"},
+				customSANs: []string{"write.project-b.global.sql-psc.goog"},
 				caMode:     "CUSTOMER_MANAGED_CAS_CA",
 			},
 			{
 				name:    "unauthorized custom domain over SQLData internal CA",
-				domain:  "db.victim.example.com",
+				domain:  "other.example.com",
 				dialOpt: WithSQLData(),
 				caMode:  "GOOGLE_MANAGED_INTERNAL_CA",
 			},
@@ -1469,9 +1469,9 @@ func TestDialerWithSqlData_DomainVerification(t *testing.T) {
 				addr, cleanupServer := startMockServer(t, echoHandler(&streamCalls))
 				defer cleanupServer()
 
-				inst := mock.NewFakeCSQLInstance("attacker-proj", "reg", "rogue-inst",
+				inst := mock.NewFakeCSQLInstance("project-a", "reg", "instance-a",
 					mock.WithServerCAMode(tc.caMode),
-					mock.WithDNS("rogue.12345.reg.sql-psc.goog"),
+					mock.WithDNS("instance-a.12345.reg.sql-psc.goog"),
 					mock.WithCustomSANs(tc.customSANs...),
 				)
 				client, cleanupAPI, err := mock.NewSQLAdminService(ctx, mock.InstanceGetSuccess(inst, 1))
@@ -1484,7 +1484,7 @@ func TestDialerWithSqlData_DomainVerification(t *testing.T) {
 					}
 				}()
 
-				cn, err := instance.ParseConnNameWithDomainName("attacker-proj:reg:rogue-inst", tc.domain)
+				cn, err := instance.ParseConnNameWithDomainName("project-a:reg:instance-a", tc.domain)
 				if err != nil {
 					t.Fatalf("ParseConnNameWithDomainName failed: %v", err)
 				}

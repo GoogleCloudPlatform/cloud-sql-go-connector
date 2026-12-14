@@ -901,8 +901,7 @@ func recordDialFailure(ctx context.Context, mr tel.MetricRecorder, attrs tel.Att
 
 // verifySQLDataDomainName verifies that a DNS-resolved domain name is listed
 // in the target instance's authoritative Admin API ConnectSettings metadata
-// before opening a SQL_DATA / ConnectTunnel stream. This prevents DNS TXT/CNAME
-// poisoning from redirecting SQL_DATA sessions to an unauthorized instance.
+// before opening a SQL_DATA / ConnectTunnel stream.
 func (d *Dialer) verifySQLDataDomainName(ctx context.Context, cn instance.ConnName) error {
 	if !cn.HasDomainName() {
 		return nil

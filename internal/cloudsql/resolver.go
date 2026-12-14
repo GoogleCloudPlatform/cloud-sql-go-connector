@@ -106,11 +106,10 @@ func (r *dnsInstanceConnectionNameResolver) Resolve(ctx context.Context, icn str
 			return instance.ParseConnNameWithDomainName(db.ConnectionName, icn)
 		}
 
-		// Check CNAME before TXT so a forged TXT record at a CNAME owner name
-		// cannot preempt CNAME -> ResolveConnectSettings resolution. Preserve
-		// any caller-supplied trailing dot so absolute FQDNs stay absolute
-		// (no search domains) while relative names without a trailing dot may
-		// use configured search domains.
+		// Check CNAME before TXT so CNAME records take precedence over TXT at
+		// the same name. Preserve any caller-supplied trailing dot so absolute
+		// FQDNs stay absolute (no search domains) while relative names without
+		// a trailing dot may use configured search domains.
 		cnameVal, cnameErr := r.dnsResolver.LookupCNAME(ctx, current)
 		if cnameErr == nil {
 			normCname := NormalizeDNSName(cnameVal)
@@ -178,8 +177,8 @@ func (r *dnsInstanceConnectionNameResolver) queryDNS(ctx context.Context, lookup
 	validByKey := make(map[string]instance.ConnName)
 	for _, record := range records {
 		// Parse the target as a CN while preserving the originally configured
-		// domain name so TLS verification always validates the user-configured
-		// domain rather than an untrusted CNAME target.
+		// domain name so TLS verification validates the configured domain
+		// rather than an intermediate CNAME target.
 		cn, parseErr := instance.ParseConnNameWithDomainName(record, configuredDomain)
 		if parseErr != nil {
 			perr = fmt.Errorf("unable to parse TXT for %q -> %q : %w", lookupDomain, record, parseErr)

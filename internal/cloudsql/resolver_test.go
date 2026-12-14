@@ -248,8 +248,8 @@ func TestDNSInstanceNameResolver_Lookup_Success_CnameChainTxt(t *testing.T) {
 	dnsName := "name1.example.com"
 	cname2 := "name2.example.com"
 	cname3 := "name3.example.com"
-	// Preserves originally configured dnsName so TLS verification always
-	// validates the user-configured domain rather than an untrusted CNAME target.
+	// Preserves originally configured dnsName so TLS verification validates the
+	// configured domain rather than an intermediate CNAME target.
 	want, _ := instance.ParseConnNameWithDomainName("my-project:my-region:my-instance", dnsName)
 
 	r := dnsInstanceConnectionNameResolver{
@@ -433,8 +433,8 @@ func TestDNSInstanceNameResolver_RejectsAmbiguousMultiTXT(t *testing.T) {
 		fr := &fakeResolver{
 			multiTxtEntries: map[string][]string{
 				"ambiguous.example.com": {
-					"aaa-attacker:us-central1:rogue",
-					"my-project:us-central1:victim",
+					"project-a:us-central1:instance-a",
+					"project-b:us-central1:instance-b",
 				},
 			},
 		}
@@ -473,7 +473,7 @@ func TestDNSInstanceNameResolver_RejectsAmbiguousMultiTXT(t *testing.T) {
 func TestDNSInstanceNameResolver_PrefersCNAMEOverTXT(t *testing.T) {
 	dnsName := "db.example.com"
 	cnameTarget := "0123456789ab.fedcba9876543.europe-north2.sql-psc.goog"
-	realConnName := "victim-project:europe-north2:victim-instance"
+	realConnName := "project-a:europe-north2:instance-a"
 	want, _ := instance.ParseConnNameWithDomainName(realConnName, dnsName)
 
 	client, cleanup, err := mock.NewSQLAdminService(
@@ -490,7 +490,7 @@ func TestDNSInstanceNameResolver_PrefersCNAMEOverTXT(t *testing.T) {
 			dnsName: cnameTarget,
 		},
 		txtEntries: map[string]string{
-			dnsName: "attacker-project:us-central1:rogue-instance",
+			dnsName: "project-b:us-central1:instance-b",
 		},
 	}
 	r := dnsInstanceConnectionNameResolver{

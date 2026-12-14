@@ -675,19 +675,19 @@ func TestCollectAuthoritativeDNSNames_FiltersGoogleManagedCustomSANs(t *testing.
 	db := &sqladmin.ConnectSettings{
 		DnsName: "legacy.us-central1.sql.goog.",
 		DnsNames: []*sqladmin.DnsNameMapping{
-			{Name: "attacker.proj.us-central1.sql-psc.goog"},
+			{Name: "instance-a.project-a.us-central1.sql-psc.goog"},
 		},
 		CustomSubjectAlternativeNames: []string{
 			"db.customer.example.com",
-			"cluster1.victimproj.global.sql-psc.goog",
-			"primary.grp.victimproj.global.sql-psa.goog.",
-			"primary.grp.victimproj.global.sql-psa-autopush.goog",
-			"VICTIM.US-CENTRAL1.SQL.GOOG",
+			"cluster1.project-b.global.sql-psc.goog",
+			"primary.grp.project-b.global.sql-psa.goog.",
+			"primary.grp.project-b.global.sql-psa-autopush.goog",
+			"INSTANCE-B.US-CENTRAL1.SQL.GOOG",
 		},
 	}
 
 	got := collectAuthoritativeDNSNames(db)
-	if !IsAllowedDNSName("attacker.proj.us-central1.sql-psc.goog", got) {
+	if !IsAllowedDNSName("instance-a.project-a.us-central1.sql-psc.goog", got) {
 		t.Errorf("expected DnsNames entry to be allowed, got %v", got)
 	}
 	if !IsAllowedDNSName("legacy.us-central1.sql.goog", got) {
@@ -696,14 +696,14 @@ func TestCollectAuthoritativeDNSNames_FiltersGoogleManagedCustomSANs(t *testing.
 	if !IsAllowedDNSName("db.customer.example.com", got) {
 		t.Errorf("expected non-Google custom SAN to be allowed, got %v", got)
 	}
-	for _, spoofed := range []string{
-		"cluster1.victimproj.global.sql-psc.goog",
-		"primary.grp.victimproj.global.sql-psa.goog",
-		"primary.grp.victimproj.global.sql-psa-autopush.goog",
-		"victim.us-central1.sql.goog",
+	for _, filtered := range []string{
+		"cluster1.project-b.global.sql-psc.goog",
+		"primary.grp.project-b.global.sql-psa.goog",
+		"primary.grp.project-b.global.sql-psa-autopush.goog",
+		"instance-b.us-central1.sql.goog",
 	} {
-		if IsAllowedDNSName(spoofed, got) {
-			t.Errorf("expected Google-managed custom SAN %q to be filtered out, got %v", spoofed, got)
+		if IsAllowedDNSName(filtered, got) {
+			t.Errorf("expected Google-managed custom SAN %q to be filtered out, got %v", filtered, got)
 		}
 	}
 }

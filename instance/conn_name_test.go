@@ -42,15 +42,15 @@ func TestParseConnName(t *testing.T) {
 			want: ConnName{},
 		},
 		{
-			name: "project:region:instance/restart#", // path/fragment injection
+			name: "project:region:inst/a#b?c=d", // slash, fragment, and query delimiters
 			want: ConnName{},
 		},
 		{
-			name: "project:region:../../other/instances/victim", // path traversal
+			name: "project:region:../other/instance-b", // relative path segments
 			want: ConnName{},
 		},
 		{
-			name: "project/evil:region:instance", // slash in project
+			name: "project/a:region:instance", // slash in project
 			want: ConnName{},
 		},
 		{
@@ -58,11 +58,11 @@ func TestParseConnName(t *testing.T) {
 			want: ConnName{},
 		},
 		{
-			name: "project:region:instance?foo=bar", // query injection
+			name: "project:region:inst?c=d", // query delimiter
 			want: ConnName{},
 		},
 		{
-			name: "prefix project:region:instance suffix", // unanchored garbage
+			name: "prefix project:region:instance suffix", // extra surrounding text
 			want: ConnName{},
 		},
 		{

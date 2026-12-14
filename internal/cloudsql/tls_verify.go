@@ -152,10 +152,7 @@ func verifyPeerCertificateFunc(
 
 		// When dialed via a domain name, verify that it appears in the target
 		// instance's authoritative Admin API DNS names before accepting a SAN
-		// match. This prevents cross-instance impersonation under shared CAS
-		// CA pools (GOOGLE_MANAGED_CAS_CA / CUSTOMER_MANAGED_CAS_CA) and
-		// write-endpoint CNAME DNS poisoning against legacy internal-CA
-		// instances.
+		// match.
 		requireStrictSAN := false
 		effectiveServerName := opts.serverName
 		if cn.HasDomainName() {
