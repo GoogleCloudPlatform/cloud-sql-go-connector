@@ -41,7 +41,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func startMockServer(t *testing.T, handler func(sqlpb.SqlDataService_StreamSqlDataServer) error) (string, func()) {
@@ -142,28 +141,24 @@ func TestDialerWithSqlData(t *testing.T) {
 
 func TestDialerWithSqlData_AutoIAMAuthN(t *testing.T) {
 	tcs := []struct {
-		desc        string
-		dialOpts    []DialOption
-		wantAuthVal uint64
-		hasAuthType bool
+		desc         string
+		dialOpts     []DialOption
+		wantAuthType sqlpb.StartSession_DatabaseAuthenticationType
 	}{
 		{
-			desc:        "Auto IAM enabled via WithDialIAMAuthN(true)",
-			dialOpts:    []DialOption{WithSQLData(), WithDialIAMAuthN(true)},
-			wantAuthVal: 2, // AUTO_IAM_AUTHENTICATION
-			hasAuthType: true,
+			desc:         "Auto IAM enabled via WithDialIAMAuthN(true)",
+			dialOpts:     []DialOption{WithSQLData(), WithDialIAMAuthN(true)},
+			wantAuthType: sqlpb.StartSession_AUTO_IAM_AUTHENTICATION,
 		},
 		{
-			desc:        "Auto IAM enabled with WithConnectTunnel and WithDialIAMAuthN(true)",
-			dialOpts:    []DialOption{WithConnectTunnel(), WithDialIAMAuthN(true)},
-			wantAuthVal: 2, // AUTO_IAM_AUTHENTICATION
-			hasAuthType: true,
+			desc:         "Auto IAM enabled with WithConnectTunnel and WithDialIAMAuthN(true)",
+			dialOpts:     []DialOption{WithConnectTunnel(), WithDialIAMAuthN(true)},
+			wantAuthType: sqlpb.StartSession_AUTO_IAM_AUTHENTICATION,
 		},
 		{
-			desc:        "Auto IAM disabled via WithDialIAMAuthN(false)",
-			dialOpts:    []DialOption{WithSQLData(), WithDialIAMAuthN(false)},
-			wantAuthVal: 0,
-			hasAuthType: false,
+			desc:         "Auto IAM disabled via WithDialIAMAuthN(false)",
+			dialOpts:     []DialOption{WithSQLData(), WithDialIAMAuthN(false)},
+			wantAuthType: sqlpb.StartSession_DATABASE_AUTHENTICATION_TYPE_UNSPECIFIED,
 		},
 	}
 
@@ -215,28 +210,8 @@ func TestDialerWithSqlData_AutoIAMAuthN(t *testing.T) {
 				t.Fatal("expected StartSession message, got nil")
 			}
 
-			// Parse unknown fields from StartSession looking for field 4 (authentication_type)
-			raw := startSession.ProtoReflect().GetUnknown()
-			var gotAuthVal uint64
-			var foundAuthType bool
-			for len(raw) > 0 {
-				num, typ, n := protowire.ConsumeField(raw)
-				if n < 0 {
-					t.Fatalf("failed to parse unknown fields: %v", protowire.ParseError(n))
-				}
-				if num == 4 && typ == protowire.VarintType {
-					val, _ := protowire.ConsumeVarint(raw[protowire.SizeTag(num):])
-					gotAuthVal = val
-					foundAuthType = true
-				}
-				raw = raw[n:]
-			}
-
-			if foundAuthType != tc.hasAuthType {
-				t.Errorf("foundAuthType = %v, want %v", foundAuthType, tc.hasAuthType)
-			}
-			if foundAuthType && gotAuthVal != tc.wantAuthVal {
-				t.Errorf("got authentication_type = %d, want %d", gotAuthVal, tc.wantAuthVal)
+			if got := startSession.GetAuthenticationType(); got != tc.wantAuthType {
+				t.Errorf("got authentication_type = %v, want %v", got, tc.wantAuthType)
 			}
 		})
 	}
