@@ -30,7 +30,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // Dialer is the interface that wraps the ConnectSQLDataService and Close methods.
@@ -211,15 +210,7 @@ func (d *GrpcDialer) ConnectSQLDataService(ctx context.Context, cn instance.Conn
 		InstanceId: instanceID,
 	}
 	if autoIAM {
-		// TODO: Replace this reflection code with startSession.AuthenticationType = sqlpb.StartSession_AUTO_IAM_AUTHENTICATION
-		// (or startSession.SetAutoIAM(true)) once the published cloud.google.com/go/sql library includes this field.
-		// Field 4: authentication_type (varint) = AUTO_IAM_AUTHENTICATION (2).
-		// Set unknown field so that the wire format includes authentication_type
-		// even if the generated proto struct does not yet expose field 4.
-		raw := startSession.ProtoReflect().GetUnknown()
-		raw = protowire.AppendTag(raw, 4, protowire.VarintType)
-		raw = protowire.AppendVarint(raw, 2)
-		startSession.ProtoReflect().SetUnknown(raw)
+		startSession.AuthenticationType = sqlpb.StartSession_AUTO_IAM_AUTHENTICATION
 	}
 	err = stream.Send(&sqlpb.StreamSqlDataRequest{
 		Message: &sqlpb.StreamSqlDataRequest_StartSession{

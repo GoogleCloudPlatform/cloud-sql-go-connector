@@ -7,7 +7,7 @@ require (
 	cloud.google.com/go/auth/oauth2adapt v0.3.1
 	cloud.google.com/go/compute/metadata v0.10.0
 	cloud.google.com/go/monitoring v1.32.1
-	cloud.google.com/go/sql v0.7.0
+	cloud.google.com/go/sql v0.8.0
 	// Pinned: v0.61.0+ prints a deprecation notice to the standard logger on
 	// first use, which every application would see once metrics are on by
 	// default. Replace with an OTLP or in-house exporter before bumping.
