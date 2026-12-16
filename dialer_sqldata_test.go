@@ -1133,8 +1133,7 @@ func TestDialerWithSqlDataAndConnectTunnel_Error(t *testing.T) {
 }
 
 // metadataTokenProvider returns tokens marked the way the auth library marks
-// tokens from the Compute Engine metadata server, as on GCE and GKE. The auth
-// library does not check the universe domain of such tokens.
+// tokens from the Compute Engine metadata server, as on GCE and GKE.
 type metadataTokenProvider struct{}
 
 func (metadataTokenProvider) Token(context.Context) (*auth.Token, error) {
@@ -1204,6 +1203,9 @@ func TestDialerWithSqlData_UniverseDomain(t *testing.T) {
 			envUD: ud,
 			opts: []Option{WithCredentials(auth.NewCredentials(&auth.CredentialsOptions{
 				TokenProvider: metadataTokenProvider{},
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return ud, nil
+				}),
 			}))},
 			wantAddr: "sqladmin.tpc.example:443",
 		},
