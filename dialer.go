@@ -1125,7 +1125,7 @@ func (d *Dialer) connectInstanceIP(ctx context.Context, cn instance.ConnName, cf
 	}
 	ci, err := c.ConnectionInfo(ctx)
 	if err != nil {
-		d.removeCached(ctx, cn, c, err)
+		d.removeCachedOnError(ctx, cn, c, err)
 		attrs.DialStatus = tel.ConnectError
 		attrs.ConnectionPart, attrs.AttemptStatus = tel.ClassifyDialError(err)
 		mr.RecordConnectLatencies(ctx, attrs, time.Since(startTime).Milliseconds())
@@ -1147,7 +1147,7 @@ func (d *Dialer) connectInstanceIP(ctx context.Context, cn instance.ConnName, cf
 		// Block on refreshed connection info
 		ci, err = c.ConnectionInfo(ctx)
 		if err != nil {
-			d.removeCached(ctx, cn, c, err)
+			d.removeCachedOnError(ctx, cn, c, err)
 			attrs.DialStatus = tel.ConnectError
 			attrs.ConnectionPart, attrs.AttemptStatus = tel.ClassifyDialError(err)
 			mr.RecordConnectLatencies(ctx, attrs, time.Since(startTime).Milliseconds())
@@ -1176,7 +1176,7 @@ func (d *Dialer) connectInstanceIP(ctx context.Context, cn instance.ConnName, cf
 			// Remove the instance from the cache so that future calls to Dial() will block
 			// until the certificate is refreshed successfully.
 			d.logger.Debugf(ctx, "[%v] Connection failed: %v", cn.String(), err)
-			d.removeCached(ctx, cn, c, err)
+			d.removeCachedOnError(ctx, cn, c, err)
 		}
 		attrs.DialStatus = tel.ConnectError
 		attrs.ConnectionPart, attrs.AttemptStatus = tel.ClassifyDialError(err)
@@ -1360,6 +1360,27 @@ func (d *Dialer) isTLSError(err error) bool {
 	return false
 }
 
+// removeCachedOnError removes c from the cache after a failed Dial, Warmup or
+// EngineVersion call, unless the caller's own context has already ended. A
+// cancelled or expired caller context says nothing about the instance, and the
+// cache entry is shared: removing it would close every open connection to the
+// instance and cancel the refresh that other callers are waiting on.
+func (d *Dialer) removeCachedOnError(
+	ctx context.Context,
+	i instance.ConnName, c *monitoredCache, err error,
+) {
+	if ctx.Err() != nil {
+		d.logger.Debugf(
+			ctx,
+			"[%v] Keeping connection info in cache, caller context ended: %v",
+			i.String(),
+			err,
+		)
+		return
+	}
+	d.removeCached(ctx, i, c, err)
+}
+
 // removeCached stops all background refreshes, closes open sockets, and deletes
 // the cache entry.
 func (d *Dialer) removeCached(
@@ -1426,7 +1447,7 @@ func (d *Dialer) EngineVersion(ctx context.Context, icn string) (string, error) 
 	}
 	ci, err := c.ConnectionInfo(ctx)
 	if err != nil {
-		d.removeCached(ctx, cn, c, err)
+		d.removeCachedOnError(ctx, cn, c, err)
 		return "", err
 	}
 	return ci.DBVersion, nil
@@ -1450,7 +1471,7 @@ func (d *Dialer) Warmup(ctx context.Context, icn string, opts ...DialOption) err
 	}
 	_, err = c.ConnectionInfo(ctx)
 	if err != nil {
-		d.removeCached(ctx, cn, c, err)
+		d.removeCachedOnError(ctx, cn, c, err)
 	}
 	return err
 }
