@@ -862,6 +862,62 @@ func TestDialerRemovesInvalidInstancesFromCache(t *testing.T) {
 
 }
 
+func TestDialerKeepsCacheWhenCallerContextEnds(t *testing.T) {
+	// The SQL Admin API blocks, so the first refresh stays in flight while
+	// two callers wait on it with different deadlines.
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	defer close(unblock)
+
+	d, err := NewDialer(
+		context.Background(),
+		WithTokenSource(mock.EmptyTokenSource{}),
+		WithAdminAPIEndpoint(srv.URL),
+	)
+	if err != nil {
+		t.Fatalf("expected NewDialer to succeed, but got error: %v", err)
+	}
+	defer d.Close()
+
+	icn := "my-project:my-region:my-instance"
+	inst, _ := instance.ParseConnName(icn)
+
+	longCtx, cancelLong := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancelLong()
+	longErr := make(chan error, 1)
+	go func() {
+		_, err := d.Dial(longCtx, icn)
+		longErr <- err
+	}()
+
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelShort()
+	if _, err := d.Dial(shortCtx, icn); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short Dial: want context.DeadlineExceeded, got %v", err)
+	}
+
+	// The short caller giving up must not evict the shared cache entry.
+	d.lock.RLock()
+	_, ok := d.cache[createKey(inst)]
+	d.lock.RUnlock()
+	if !ok {
+		t.Fatal("cache entry was removed when the caller's context ended")
+	}
+
+	// The long caller keeps waiting until its own deadline instead of being
+	// cancelled along with the short one.
+	if err := <-longErr; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("long Dial: want context.DeadlineExceeded, got %v", err)
+	}
+}
+
 func TestDialRefreshesExpiredCertificates(t *testing.T) {
 	d, err := NewDialer(context.Background(),
 		WithTokenSource(mock.EmptyTokenSource{}),
