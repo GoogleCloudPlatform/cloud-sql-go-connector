@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.27.4](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.3...v1.27.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** bump github.com/jackc/pgx/v5 to e2af963a22ae ([#1305](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1305)) ([0c17771](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/0c17771477c019228fe3f907d0ed2984b751d7cd))
+* keep cached instance when the caller's context ends ([#1304](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1304)) ([9b5a24c](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/9b5a24c5889ecef719b3bf396a8ef0bda30cd649)), refs [#1287](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1287)
+* update dependencies to latest ([#1296](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1296)) ([856d971](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/856d9716b0ee8f019efae0e7c32e322984f39409))
+* update dependencies to latest ([#1303](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1303)) ([a096988](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/a0969886e264a3cbac1526c3e694d80b0ddc3a24))
+* update dependencies to latest ([#1308](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/issues/1308)) ([8822f73](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/commit/8822f737b2bfad468c0e6321894e0b91085337b2))
+
 ## [1.27.3](https://github.com/GoogleCloudPlatform/cloud-sql-go-connector/compare/v1.27.2...v1.27.3) (2026-12-15)
 
 
