@@ -63,6 +63,7 @@ func TestRegisteredDriverConnectionContext(t *testing.T) {
 				cleanup, err := drv.register(name,
 					cloudsqlconn.WithTokenSource(mock.EmptyTokenSource{}),
 					cloudsqlconn.WithHTTPClient(&http.Client{Transport: transport}),
+					cloudsqlconn.WithBuiltInMetrics(false),
 				)
 				if err != nil {
 					t.Fatal(err)
