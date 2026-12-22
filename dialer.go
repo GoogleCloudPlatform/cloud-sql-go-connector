@@ -1515,9 +1515,10 @@ type instrumentedConn struct {
 // bytes read
 func (i *instrumentedConn) Read(b []byte) (int, error) {
 	bytesRead, err := i.Conn.Read(b)
-	if err == nil {
+	if bytesRead > 0 {
 		i.bytesRead.Add(int64(bytesRead))
-	} else {
+	}
+	if err != nil {
 		i.errFunc(err)
 	}
 	return bytesRead, err
@@ -1527,9 +1528,10 @@ func (i *instrumentedConn) Read(b []byte) (int, error) {
 // bytes written
 func (i *instrumentedConn) Write(b []byte) (int, error) {
 	bytesWritten, err := i.Conn.Write(b)
-	if err == nil {
+	if bytesWritten > 0 {
 		i.bytesWritten.Add(int64(bytesWritten))
-	} else {
+	}
+	if err != nil {
 		i.errFunc(err)
 	}
 	return bytesWritten, err
