@@ -3,7 +3,7 @@ module cloud.google.com/go-cloudrun/mysql
 go 1.26.0
 
 require (
-	cloud.google.com/go/cloudsqlconn v1.27.3
+	cloud.google.com/go/cloudsqlconn v1.27.4
 	github.com/go-sql-driver/mysql v1.11.0
 )
 

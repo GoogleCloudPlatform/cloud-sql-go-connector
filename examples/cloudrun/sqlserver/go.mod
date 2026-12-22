@@ -2,7 +2,7 @@ module cloud.google.com/go-cloudrun/sqlserver
 
 go 1.26.0
 
-require cloud.google.com/go/cloudsqlconn v1.27.3
+require cloud.google.com/go/cloudsqlconn v1.27.4
 
 require (
 	cloud.google.com/go/auth v0.24.8 // indirect
