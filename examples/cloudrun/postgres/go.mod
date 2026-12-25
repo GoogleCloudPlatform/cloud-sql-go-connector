@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	cloud.google.com/go/cloudsqlconn v1.27.4
-	github.com/jackc/pgx/v5 v5.13.1-0.20261212160350-e2af963a22ae
+	github.com/jackc/pgx/v5 v5.14.0
 )
 
 require (
