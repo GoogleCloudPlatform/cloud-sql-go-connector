@@ -1430,6 +1430,52 @@ func TestDialerUpdatesAutomaticallyAfterDnsChange(t *testing.T) {
 
 }
 
+func TestDialerDNSFailoverDuringDial(t *testing.T) {
+	const domain = "update.example.com"
+	inst := mock.NewFakeCSQLInstance("my-project", "my-region", "my-instance", mock.WithDNS(domain))
+	r := &changingResolver{}
+	d := setupDialer(t, setupConfig{
+		testInstance: inst,
+		reqs: []*mock.Request{
+			mock.InstanceGetSuccess(inst, 1),
+			mock.CreateEphemeralSuccess(inst, 1),
+		},
+		dialerOptions: []Option{
+			WithFailoverPeriod(time.Hour),
+			WithResolver(r),
+			withMockDNSResolver(&mockNetResolver{}),
+			WithTokenSource(mock.EmptyTokenSource{}),
+		},
+	})
+	defer d.Close()
+
+	// Trigger the monitor synchronously between selecting the instance and
+	// registering the socket, without depending on the polling interval.
+	var retired *monitoredCache
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		d.lock.RLock()
+		retired = d.cache[cacheKey{domainName: domain}]
+		d.lock.RUnlock()
+		r.stage.Store(1)
+		retired.checkDomainName(ctx)
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, err := d.Dial(ctx, domain, WithOneOffDialFunc(dial))
+	if conn != nil {
+		conn.Close()
+		t.Fatal("Dial returned a connection to the retired instance")
+	}
+	var dialErr *errtype.DialError
+	if !errors.As(err, &dialErr) || dialErr.Message != "connection info cache closed during dial" {
+		t.Fatalf("expected a dial error for the retired cache, got %v", err)
+	}
+	if got := retired.openConnsCount.Load(); got != 0 {
+		t.Errorf("retired cache has %d open connections, want 0", got)
+	}
+}
+
 func TestDialerClosesOldConnectionsOpenAfterDnsChange(t *testing.T) {
 	// At first, the resolver will resolve
 	// update.example.com to "my-instance"
