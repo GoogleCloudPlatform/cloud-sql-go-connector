@@ -3898,3 +3898,37 @@ func TestDialerWarnsOnceOnDNSCNFallback(t *testing.T) {
 		}
 	})
 }
+
+type partialIOConn struct{ net.Conn }
+
+func (partialIOConn) Read(b []byte) (int, error) {
+	return copy(b, "abc"), io.EOF
+}
+
+func (partialIOConn) Write(b []byte) (int, error) {
+	return len(b) / 2, io.ErrShortWrite
+}
+
+func TestInstrumentedConnCountsPartialIO(t *testing.T) {
+	var reported []error
+	c := &instrumentedConn{
+		Conn:    partialIOConn{},
+		errFunc: func(err error) { reported = append(reported, err) },
+	}
+	buf := make([]byte, 8)
+	if n, err := c.Read(buf); n != 3 || err != io.EOF {
+		t.Fatalf("Read = (%d, %v), want (3, EOF)", n, err)
+	}
+	if n, err := c.Write(buf); n != 4 || err != io.ErrShortWrite {
+		t.Fatalf("Write = (%d, %v), want (4, short write)", n, err)
+	}
+	if got := c.bytesRead.Load(); got != 3 {
+		t.Errorf("bytes read = %d, want 3", got)
+	}
+	if got := c.bytesWritten.Load(); got != 4 {
+		t.Errorf("bytes written = %d, want 4", got)
+	}
+	if !slices.Equal(reported, []error{io.EOF, io.ErrShortWrite}) {
+		t.Errorf("reported errors = %v, want EOF and short write", reported)
+	}
+}
