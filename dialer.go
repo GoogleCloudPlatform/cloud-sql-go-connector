@@ -1204,16 +1204,6 @@ func (d *Dialer) connectInstanceIP(ctx context.Context, cn instance.ConnName, cf
 
 	latency := time.Since(startTime).Milliseconds()
 	openTime := time.Now()
-	n := c.openConnsCount.Add(1)
-	trace.RecordOpenConnections(ctx, int64(n), d.dialerID, cn.String())
-	trace.RecordDialLatency(ctx, cn.String(), d.dialerID, latency)
-	attrs.DialStatus = tel.ConnectSuccess
-	attrs.ConnectionPart = ""
-	attrs.AttemptStatus = tel.ConnectSuccess
-	mr.RecordOpenConnection(ctx, attrs)
-	mr.RecordConnectLatencies(ctx, attrs, latency)
-	mr.RecordOpenConnectionCount(ctx, attrs)
-
 	closeFunc := func() {
 		durationSec := time.Since(openTime).Seconds()
 		n := c.openConnsCount.Add(^uint64(0)) // c.openConnsCount = c.openConnsCount - 1
@@ -1237,15 +1227,37 @@ func (d *Dialer) connectInstanceIP(ctx context.Context, cn instance.ConnName, cf
 			_ = netConn.Close() // best effort close attempt
 		}
 	}
-	iConn := newInstrumentedConn(netConn, closeFunc, errFunc, d.dialerID, cn.String())
-
-	// If this connection was opened using a Domain Name, then store it for later
-	// in case it needs to be forcibly closed.
+	// A DNS change can retire this cache while connect is in flight. Check
+	// and register under the same lock as monitoredCache.Close so it either
+	// sees this connection or we discard it before reporting success.
 	if cn.HasDomainName() {
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			_ = netConn.Close()
+			err = errtype.NewDialError("connection info cache closed during dial", cn.String(), nil)
+			attrs.DialStatus = tel.ConnectError
+			attrs.ConnectionPart, attrs.AttemptStatus = tel.ClassifyDialError(err)
+			mr.RecordConnectLatencies(ctx, attrs, latency)
+			mr.RecordOpenConnectionCount(ctx, attrs)
+			return nil, err
+		}
+	}
+	attrs.DialStatus = tel.ConnectSuccess
+	attrs.ConnectionPart = ""
+	attrs.AttemptStatus = tel.ConnectSuccess
+	n := c.openConnsCount.Add(1)
+	iConn := newInstrumentedConn(netConn, closeFunc, errFunc, d.dialerID, cn.String())
+	if cn.HasDomainName() {
 		c.openConns = append(c.openConns, iConn)
 		c.mu.Unlock()
 	}
+
+	trace.RecordOpenConnections(ctx, int64(n), d.dialerID, cn.String())
+	trace.RecordDialLatency(ctx, cn.String(), d.dialerID, latency)
+	mr.RecordOpenConnection(ctx, attrs)
+	mr.RecordConnectLatencies(ctx, attrs, latency)
+	mr.RecordOpenConnectionCount(ctx, attrs)
 	d.logger.Debugf(ctx, "dial successful")
 	return iConn, nil
 }
